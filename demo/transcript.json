@@ -1,0 +1,110 @@
+{
+ "command": "bughunter audit http://localhost:8765",
+ "exit_code": 0,
+ "lines": [
+  [
+   0.61,
+   "  Opening http://localhost:8765/"
+  ],
+  [
+   1.47,
+   "  Read 1 sitemap file(s) listing 6 URLs"
+  ],
+  [
+   1.47,
+   "  Crawling up to 300 pages"
+  ],
+  [
+   3.74,
+   "  Browser check 1/5: http://localhost:8765/"
+  ],
+  [
+   9.94,
+   "  Browser check 2/5: http://localhost:8765/rates.html"
+  ],
+  [
+   16.14,
+   "  Browser check 3/5: http://localhost:8765/calculator.html"
+  ],
+  [
+   22.31,
+   "  Browser check 4/5: http://localhost:8765/blog/"
+  ],
+  [
+   28.47,
+   "  Browser check 5/5: http://localhost:8765/about.html"
+  ],
+  [
+   35.12,
+   "  AI review: reading site-wide text and the homepage with openai/gpt-oss-120b via groq"
+  ],
+  [
+   36.62,
+   "  AI review: reading 4 more pages"
+  ],
+  [
+   111.74,
+   "  AI review: judging 4 groups of claims with different values"
+  ],
+  [
+   146.5,
+   ""
+  ],
+  [
+   146.5,
+   "localhost: 10 issues found"
+  ],
+  [
+   146.5,
+   "  1. [High] Contradiction: Brightloan's lowest home loan interest rate is shown as 8.10% on the homepage but 8.40% on the rates page"
+  ],
+  [
+   146.5,
+   "  2. [High] Broken internal links (1)"
+  ],
+  [
+   146.5,
+   "  3. [High] Raw source code is shown to visitors (1 page)"
+  ],
+  [
+   146.5,
+   "  4. [High] Uncaught JavaScript errors (1)"
+  ],
+  [
+   146.5,
+   "  5. [Medium] Broken or unfinished text (3)"
+  ],
+  [
+   146.5,
+   "  6. [Medium] Pages that scroll sideways on a phone (2)"
+  ],
+  [
+   146.5,
+   "  7. [Medium] The sitemap lists pages that don't exist (1)"
+  ],
+  [
+   146.5,
+   "  8. [Medium] Broken placeholder text visible on pages (NaN)"
+  ],
+  [
+   146.5,
+   "  …and 2 more"
+  ],
+  [
+   146.5,
+   "  AI: openai/gpt-oss-120b via groq, 6 pages, 10,376 tokens"
+  ],
+  [
+   146.5,
+   ""
+  ],
+  [
+   146.5,
+   "Report: demo/out/localhost-20261206-1748.md"
+  ],
+  [
+   146.5,
+   "JSON:   demo/out/localhost-20261206-1748.json"
+  ]
+ ]
+}

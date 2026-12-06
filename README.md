@@ -3,6 +3,11 @@
 Point it at a website and get a ranked, plain-language bug report: what's broken, why it
 matters, and where to fix it.
 
+![AI Bug Hunter auditing a demo site](docs/demo.gif)
+
+*A real run on [a demo site with planted bugs](demo/site), sped up. Rebuild it with
+`pip install -e ".[demo]"`, `python demo/record.py`, then `python demo/make_gif.py`.*
+
 ```
 bughunter audit https://example.com
 ```

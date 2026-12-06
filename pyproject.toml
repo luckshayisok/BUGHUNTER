@@ -17,6 +17,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
+demo = ["pillow>=10"]  # demo/make_gif.py
 
 [project.scripts]
 bughunter = "bughunter.cli:main"
