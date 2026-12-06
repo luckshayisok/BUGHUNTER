@@ -12,6 +12,7 @@ pressed ("typing" sets the field's value one character at a time).
 
 from __future__ import annotations
 
+import asyncio
 import html
 import re
 import shutil
@@ -311,7 +312,7 @@ async def record_bug_video(
     result.srt_path.write_text(
         "\n".join(f"{i}\n{_srt_time(a)} --> {_srt_time(b)}\n{text}\n" for i, (a, b, text) in enumerate(cues, 1)),
         encoding="utf-8")
-    result.mp4_path = _to_mp4(out_path)
+    result.mp4_path = await asyncio.to_thread(_to_mp4, out_path)  # ffmpeg takes seconds; keep the loop free
     return result
 
 

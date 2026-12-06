@@ -18,12 +18,16 @@ dependencies = [
 [project.optional-dependencies]
 dev = ["pytest>=8"]
 demo = ["pillow>=10"]  # demo/make_gif.py
+mcp = ["mcp>=2.3"]  # bughunter mcp and bughunter serve (brings starlette and uvicorn)
 
 [project.scripts]
 bughunter = "bughunter.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+bughunter = ["web/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

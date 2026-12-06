@@ -5,15 +5,12 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
-import os
 import sys
 from pathlib import Path
 
-from .audit import run_audit
 from .crawler import CrawlError
-from .llm import PRESETS, LLMConfig, LLMError
 from .models import Finding
-from .report import to_json, to_markdown
+from .service import AI_CHOICES, audit_and_save
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -32,7 +29,7 @@ def _build_parser() -> argparse.ArgumentParser:
     audit.add_argument("--delay", type=float, default=0.25,
                        help="minimum seconds between requests, to stay polite (default 0.25)")
     audit.add_argument("--out", default="reports", help="folder for the reports (default ./reports)")
-    audit.add_argument("--ai", default="auto", choices=["auto", "none", *PRESETS],
+    audit.add_argument("--ai", default="auto", choices=AI_CHOICES,
                        help="AI provider for content review. auto = groq if GROQ_API_KEY is set, else none")
     audit.add_argument("--ai-model", help="model name (default depends on the provider)")
     audit.add_argument("--ai-base-url", help="custom OpenAI-compatible endpoint, e.g. http://my-spark:8000/v1")
@@ -42,6 +39,14 @@ def _build_parser() -> argparse.ArgumentParser:
     video = commands.add_parser("video", help="Record a bug video from a saved JSON report")
     video.add_argument("report", help="a JSON report written by 'bughunter audit'")
     _video_args(video, flag=False)
+
+    mcp = commands.add_parser("mcp", help="Run as an MCP server over stdio, so Claude can audit sites")
+    mcp.add_argument("--out", help="folder for the reports (default: bughunter-reports in your home folder)")
+
+    serve = commands.add_parser("serve", help="Open a local web page for running audits")
+    serve.add_argument("--port", type=int, default=8787, help="port on 127.0.0.1 (default 8787)")
+    serve.add_argument("--out", default="reports", help="folder for the reports (default ./reports)")
+    serve.add_argument("--no-open", action="store_true", help="don't open the page in a browser")
     return parser
 
 
@@ -85,22 +90,6 @@ def _video_main(args, progress) -> int:
     return _record(findings, data["site"], path.with_suffix(".webm"), len(findings), args, progress)
 
 
-def _ai_config(args) -> tuple[LLMConfig | None, str | None]:
-    """Returns (config, note explaining why AI review is off)."""
-    provider = args.ai
-    if provider == "auto":
-        if os.environ.get("GROQ_API_KEY"):
-            provider = "groq"
-        else:
-            return None, "AI review was skipped: set GROQ_API_KEY (or pass --ai ollama) to turn it on."
-    if provider == "none":
-        return None, "AI review was turned off (--ai none)."
-    try:
-        return LLMConfig.from_preset(provider, model=args.ai_model, base_url=args.ai_base_url), None
-    except LLMError as exc:
-        return None, f"AI review was skipped: {exc}"
-
-
 def main(argv: list[str] | None = None) -> int:
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -113,26 +102,33 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "video":
         return _video_main(args, progress)
+    if args.command == "mcp":
+        from .mcp_server import run  # needs the optional "mcp" extra
 
-    ai_config, ai_skip_note = _ai_config(args)
-    if ai_skip_note:
-        progress(ai_skip_note)
+        run(Path(args.out) if args.out else None)
+        return 0
+    if args.command == "serve":
+        from .webui import serve
+
+        serve(Path(args.out), port=args.port, open_browser=not args.no_open)
+        return 0
 
     try:
-        report = asyncio.run(run_audit(
+        saved = asyncio.run(audit_and_save(
             args.url,
+            Path(args.out),
+            ai=args.ai,
+            ai_model=args.ai_model,
+            ai_base_url=args.ai_base_url,
             max_pages=args.max_pages,
             browser_pages=args.browser_pages,
             widget_pages=args.widget_pages,
             check_external=not args.no_external,
             concurrency=args.concurrency,
             delay=args.delay,
-            ai=ai_config,
             ai_pages=args.ai_pages,
             progress=progress,
         ))
-        if ai_skip_note and not report.ai_note:
-            report.ai_note = ai_skip_note
     except CrawlError as exc:
         print(f"Audit failed: {exc}", file=sys.stderr)
         return 2
@@ -140,14 +136,7 @@ def main(argv: list[str] | None = None) -> int:
         print("Audit cancelled.", file=sys.stderr)
         return 130
 
-    out_dir = Path(args.out)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    stem = f"{report.site}-{report.started_at:%Y%m%d-%H%M}"
-    md_path = out_dir / f"{stem}.md"
-    json_path = out_dir / f"{stem}.json"
-    md_path.write_text(to_markdown(report), encoding="utf-8")
-    json_path.write_text(to_json(report), encoding="utf-8")
-
+    report, md_path, json_path = saved.report, saved.md_path, saved.json_path
     findings = report.findings
     print(f"\n{report.site}: {len(findings)} issues found")
     for i, finding in enumerate(findings[:8], 1):
@@ -162,5 +151,5 @@ def main(argv: list[str] | None = None) -> int:
         print(f"  AI: {report.ai_model}, {len(report.ai_pages)} pages, {report.ai_tokens:,} tokens")
     print(f"\nReport: {md_path}\nJSON:   {json_path}")
     if args.video:
-        return _record(findings, report.site, out_dir / f"{stem}.webm", len(findings), args, progress)
+        return _record(findings, report.site, json_path.with_suffix(".webm"), len(findings), args, progress)
     return 0

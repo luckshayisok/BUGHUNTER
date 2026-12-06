@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bug Hunter</title>
+<link rel="stylesheet" href="/style.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="#/">Bug Hunter</a>
+  <span class="tag">local · 127.0.0.1</span>
+  <span class="spacer"></span>
+  <span id="ai-status" class="tag"></span>
+</header>
+
+<div class="layout">
+  <aside>
+    <form id="audit-form" class="panel" autocomplete="off">
+      <h2>New audit</h2>
+      <label for="url">Website</label>
+      <input id="url" name="url" type="text" inputmode="url" placeholder="https://example.com" required>
+      <div class="row">
+        <div>
+          <label for="max_pages">Pages</label>
+          <input id="max_pages" name="max_pages" type="number" min="1" max="1000" value="100">
+        </div>
+        <div>
+          <label for="browser_pages">In browser</label>
+          <input id="browser_pages" name="browser_pages" type="number" min="0" max="30" value="6">
+        </div>
+        <div>
+          <label for="widget_pages">Calculators</label>
+          <input id="widget_pages" name="widget_pages" type="number" min="0" max="20" value="4">
+        </div>
+      </div>
+      <label for="ai">AI review</label>
+      <select id="ai" name="ai"></select>
+      <button type="submit" id="start">Start audit</button>
+      <p class="hint">Reads only: never submits forms, clicks or logs in.</p>
+      <p id="form-error" class="error" hidden></p>
+    </form>
+
+    <section class="panel">
+      <h2>Reports</h2>
+      <ul id="reports" class="reports"></ul>
+    </section>
+  </aside>
+
+  <main id="main">
+    <div class="empty">
+      <h1>Find the bugs before the founder does.</h1>
+      <p>Enter a website on the left. The audit crawls it, opens key pages in a real browser,
+         tries unusual values in its calculators and, with an AI key, reads the text for wrong numbers and typos.</p>
+    </div>
+  </main>
+</div>
+</body>
+</html>

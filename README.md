@@ -79,6 +79,55 @@ Captions are drawn on the video and also saved as an `.srt` subtitle file. The v
 Recording follows the same safety rules: nothing is clicked or submitted, and "typing" only sets
 a field's value.
 
+## Web page
+
+```
+bughunter serve                 # opens http://127.0.0.1:8787 in your browser
+bughunter serve --port 9000 --no-open
+```
+
+Type a site, pick how many pages to check, and watch the audit's progress live. The finished
+report shows the bugs ranked by severity with their pages and evidence, links to the Markdown
+and JSON files, and a **Record bug video** button that plays the video right on the page.
+Earlier reports from `./reports` are listed on the left. Audits run one at a time; a second one
+waits for the first.
+
+The page only listens on 127.0.0.1. It refuses requests addressed to any other host name (so a
+website can't reach it through DNS rebinding), only starts work for requests sent from the page
+itself, serves nothing but report files, and puts text from audited sites on the page as plain
+text, never as HTML.
+
+## Use it from Claude (MCP)
+
+`bughunter mcp` is an MCP server, so Claude can run audits and explain the results. It has four
+tools: `audit_site(url, max_pages, browser_pages, widget_pages, ai, video)`, `list_saved_reports`,
+`get_report(name, full)` and `record_video(name, max_scenes, signature)`. Progress is reported
+while an audit runs, and reports are saved to `bughunter-reports` in your home folder (change it
+with `--out`).
+
+Claude Code:
+
+```
+claude mcp add bughunter -- C:\path\to\ai-bug-hunter\.venv\Scripts\bughunter.exe mcp
+```
+
+Claude Desktop: Settings → Developer → Edit Config, and add to `claude_desktop_config.json`:
+
+```json
+{
+  "mcpServers": {
+    "bughunter": {
+      "command": "C:\\path\\to\\ai-bug-hunter\\.venv\\Scripts\\bughunter.exe",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+Restart Claude Desktop, then ask something like *"Audit example.com and tell me the three bugs
+worth fixing first."* If `GROQ_API_KEY` is set (see below) the AI review runs too; to give the
+key only to Claude Desktop, add `"env": {"GROQ_API_KEY": "your-key"}` next to `"args"`.
+
 ## AI setup
 
 Groq (fast, has a free tier). Get a key at console.groq.com, then in PowerShell:
@@ -110,7 +159,7 @@ OpenAI-compatible server with `--ai-base-url http://host:8000/v1 --ai-model name
 ```
 python -m venv .venv
 .venv\Scripts\activate          # macOS/Linux: source .venv/bin/activate
-pip install -e ".[dev]"
+pip install -e ".[dev,mcp]"      # mcp: needed for bughunter mcp and bughunter serve
 python -m playwright install chromium
 ```
 
@@ -136,7 +185,8 @@ The tests crawl a fake site with planted bugs (no network access) and check that
 reported, and that known false positives (bot blocks, cancelled requests, titles streamed
 into `<body>`) are not. Calculator tests run real Chromium against local buggy, wrong, correct
 and server-side calculators and a self-submitting lead form, and the local server confirms it
-never received a single submission.
+never received a single submission. The MCP server is tested through a real MCP client, and the
+web page through its API, including the requests it must refuse.
 
 ## Roadmap
 
@@ -144,4 +194,4 @@ never received a single submission.
 2. ~~AI review of page content: typos, contradictions between pages, suspicious numbers~~ (done)
 3. ~~Edge-case testing of calculators and forms, without ever submitting them~~ (done)
 4. ~~Automatic screen recording of each bug, with captions~~ (done)
-5. MCP server (`audit_site(url)`) and a simple web UI
+5. ~~MCP server (`audit_site(url)`) and a simple web UI~~ (done)
