@@ -267,6 +267,17 @@ def test_many_calculators_are_spread_across_loan_types():
     slugs = " ".join(chosen)
     assert "home-loan" in slugs and "car-loan" in slugs and "lakh" in slugs
 
+    # The page limit stopped the crawl before the home loan calculators, but the sitemap lists them;
+    # and articles that merely mention EMIs don't take calculators' places.
+    crawled = {u: p for u, p in pages.items() if "home-loan" not in u}
+    crawled.update({base + f"advice/{s}/": SimpleNamespace(url=base + f"advice/{s}/", final_url=base + f"advice/{s}/",
+                                                          fetched=True, broken=False, is_html=True)
+                    for s in ("what-is-emi-and-how-banks-work-it-out", "emi-or-lump-sum-for-weddings-and-travel")})
+    result = SimpleNamespace(pages=crawled, root_url=base, sitemap_urls=[u for u in pages if "home-loan" in u])
+    chosen = pick_widget_pages(result, 7)
+    assert any("home-loan" in u for u in chosen)
+    assert sum("advice/" in u for u in chosen) <= 1  # one per section at most, from the first pass
+
 
 def test_server_side_calculator_is_not_judged(site):
     report = site[0]["server.html"]

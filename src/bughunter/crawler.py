@@ -145,7 +145,10 @@ def extract_page_info(html: str, page_url: str) -> PageInfo:
     title_tag = next((t for t in soup.find_all("title") if t.find_parent("svg") is None), None)
     title = title_tag.get_text(" ", strip=True) if title_tag else None
 
-    links = _dedupe(normalize_url(a["href"], base) for a in soup.find_all("a", href=True))
+    # Cloudflare hides email addresses behind /cdn-cgi/l/email-protection links and its script turns
+    # them back into mailto: links in the browser, so they aren't broken links for visitors.
+    links = _dedupe(normalize_url(a["href"], base) for a in soup.find_all("a", href=True)
+                    if "/cdn-cgi/l/email-protection" not in a["href"])
 
     resources: list[str | None] = []
     for tag, attr in RESOURCE_TAGS:

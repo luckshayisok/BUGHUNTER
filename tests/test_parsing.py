@@ -59,3 +59,10 @@ def test_title_streamed_into_body_still_counts():
 def test_base_tag_changes_link_resolution():
     html = '<head><base href="https://example.com/docs/"></head><a href="page">p</a>'
     assert extract_page_info(html, "https://example.com/").links == ["https://example.com/docs/page"]
+
+
+def test_cloudflare_email_links_are_not_followed():
+    # Cloudflare's script turns these into mailto: links in the browser; the bare URL 404s for crawlers.
+    html = ('<a href="/cdn-cgi/l/email-protection#a1d2d4d1d1ced3d5e1">Email us</a>'
+            '<a href="/cdn-cgi/l/email-protection">x</a><a href="/about/">About</a>')
+    assert extract_page_info(html, "https://example.com/").links == ["https://example.com/about/"]

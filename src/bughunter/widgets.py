@@ -728,15 +728,24 @@ def pick_widget_pages(result: CrawlResult, count: int) -> list[str]:
 
     # Sites with dozens of calculators in one section: add more of them, each bringing words not seen
     # yet, the site's most common ones first ("home", "car", "lakh" before one bank's name), and keep
-    # one place for the homepage.
+    # one place for the homepage. Calculators the sitemap lists count even if the page limit kept the
+    # crawl from reaching them, and pages whose address says "calculator" come before articles.
     room = count - 1 if result.root_url in candidates and result.root_url not in chosen else count
-    pool = [u for u in candidates if u not in chosen
+    listed = [u for u in getattr(result, "sitemap_urls", []) or []
+              if site_key(u) == site_key(result.root_url) and u not in candidates]
+    pool = [u for u in candidates + listed if u not in chosen
             and any(h in u.split("://", 1)[-1].split("/", 1)[-1].lower() for h in CALCULATOR_HINTS)]
     words = {u: _slug_words(u) for u in pool}
     freq = Counter(w for ws in words.values() for w in ws)
     seen_words: set[str] = set().union(*(_slug_words(u) for u in chosen)) if chosen else set()
+
+    def is_calculator(url: str) -> bool:
+        segments = [s for s in url.split("?")[0].split("://", 1)[-1].split("/")[1:] if s]
+        return any("calculator" in s.lower() for s in segments[-2:])
+
     while len(chosen) < room and pool:
-        best = max(pool, key=lambda u: (sum(freq[w] for w in words[u] - seen_words), -len(u)))
+        best = max(pool, key=lambda u: (is_calculator(u) and bool(words[u] - seen_words),
+                                        sum(freq[w] for w in words[u] - seen_words), -len(u)))
         if not words[best] - seen_words:
             break
         chosen.append(best)
