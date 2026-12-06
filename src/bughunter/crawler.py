@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import gzip
+import re
 import secrets
 import time
 from collections import deque
@@ -199,6 +200,28 @@ class LinkStatus:
     error: str | None = None
     checked: bool = False
     linked_from: set[str] = field(default_factory=set)
+    # Answered 404 but served the same web-app page as the site's root: the app draws its own page in a
+    # browser, so whether the link works can't be told without running it.
+    app_shell: bool = False
+
+
+APP_MOUNT = re.compile(r"""<(?:div|main)[^>]+id=["'](?:root|app|__next|__nuxt|main)["']|<app-root""", re.I)
+
+
+def _shell_fingerprint(html: str) -> tuple[str, int, bool]:
+    """(page minus whitespace and per-request nonces, length of its visible text, has an app mount point)."""
+    normal = re.sub(r"\s+", " ", re.sub(r"""\snonce=["'][^"']*["']""", "", html)).strip()
+    text = re.sub(r"<(script|style|noscript)\b.*?</\1>|<[^>]+>", " ", html, flags=re.S | re.I)
+    return normal, len(" ".join(text.split())), bool(APP_MOUNT.search(html))
+
+
+def is_app_shell(page_html: str, root_html: str) -> bool:
+    """A 404 page that is really the site's single-page app, which shows its own route in a browser."""
+    page, page_text, page_mount = _shell_fingerprint(page_html)
+    root, root_text, root_mount = _shell_fingerprint(root_html)
+    if page == root:
+        return True
+    return page_mount and root_mount and page_text < 300 and root_text < 300
 
 
 @dataclass
@@ -549,9 +572,27 @@ class Crawler:
             return
         self._log(f"Checking {len(todo)} links to other websites")
 
+        roots: dict[str, asyncio.Task] = {}  # one fetch of each website's homepage, shared
+
+        async def html_of(url: str) -> str | None:
+            resp, _, _ = await self._request(url)
+            if resp is None or "html" not in resp.headers.get("content-type", ""):
+                return None
+            return resp.text
+
         async def check(link: LinkStatus) -> None:
             link.status, link.error = await self._status_only(link.url)
             link.checked = True
+            if link.status == 404:
+                parts = urlsplit(link.url)
+                origin = f"{parts.scheme}://{parts.netloc}/"
+                if origin not in roots:
+                    roots[origin] = asyncio.ensure_future(self._request(origin))
+                root_resp, _, _ = await roots[origin]
+                if root_resp is not None and root_resp.status_code == 200 \
+                        and "html" in root_resp.headers.get("content-type", ""):
+                    page_html = await html_of(link.url)
+                    link.app_shell = page_html is not None and is_app_shell(page_html, root_resp.text)
 
         await asyncio.gather(*(check(link) for link in todo))
 

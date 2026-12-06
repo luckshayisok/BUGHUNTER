@@ -9,6 +9,8 @@ from bughunter.crawler import Crawler
 from bughunter.models import Severity
 
 HOME_TITLE = "Example | Home"
+APP_SHELL = ('<!doctype html><html><head><title>Example App</title><script nonce="{n}" src="/app.js"></script>'
+             '</head><body><div id="root"></div></body></html>')
 
 
 def page(title: str, body: str = "") -> httpx.Response:
@@ -22,6 +24,9 @@ def fake_site(request: httpx.Request) -> httpx.Response:
 
     if host == "ext.test":
         return httpx.Response(404)
+    if host == "app.test":  # a single-page app: every route gets the same page, unknown ones with a 404
+        nonce = "a1" if path == "/" else "b2"
+        return httpx.Response(200 if path == "/" else 404, html=APP_SHELL.format(n=nonce))
     if host == "blocked.test":
         return httpx.Response(403)
     if host == "linkedin.test":
@@ -42,6 +47,7 @@ def fake_site(request: httpx.Request) -> httpx.Response:
         return page(HOME_TITLE, '<a href="/a">A</a><a href="/missing">broken</a>'
                                 '<a href="https://ext.test/x">ext</a><a href="https://blocked.test/">blocked</a>'
                                 '<a href="https://linkedin.test/in/founder">founder</a>'
+                                '<a href="https://app.test/login">log in</a>'
                                 '<img src="http://cdn.test/pic.png">')
     if path == "/a":
         return page("Page A", '<a href="/">home</a><a href="/crash">crash</a>')
@@ -89,10 +95,22 @@ def test_each_planted_bug_is_found():
     assert found["no-https-redirect"].severity == Severity.MEDIUM
     assert found["mixed-content"].urls == ["https://example.test/"]
     assert "ext.test" in found["broken-external-links"].evidence[0]
-    # A 403 or LinkedIn's 999 is "couldn't verify", not "broken".
+    # A 403, LinkedIn's 999, or a web app's own 404 is "couldn't verify", not "broken".
     evidence = found["broken-external-links"].evidence
     assert len(evidence) == 1
-    assert not any("blocked.test" in line or "linkedin.test" in line for line in evidence)
+    assert not any(host in line for line in evidence for host in ("blocked.test", "linkedin.test", "app.test"))
+
+
+def test_app_shell_is_told_apart_from_a_real_404():
+    from bughunter.crawler import is_app_shell
+
+    shell = APP_SHELL.format(n="x")
+    assert is_app_shell(APP_SHELL.format(n="y"), shell)  # same page, different nonce
+    assert is_app_shell('<html><body><div id="app"></div><script src="/m.js"></script></body></html>',
+                        '<html><body><div id="app"> </div><script src="/other.js"></script></body></html>')
+    not_found = "<html><head><title>404</title></head><body><h1>Page not found</h1>" + "<p>Sorry.</p>" * 3 + "</body></html>"
+    assert not is_app_shell(not_found, shell)
+    assert not is_app_shell("<html><body><main>" + "Real article text. " * 40 + "</main></body></html>", shell)
 
 
 def test_generic_404_title_is_reported():

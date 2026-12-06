@@ -435,10 +435,17 @@ async def _test_page(page, report: WidgetPageReport) -> None:
         base = await snapshot()
         await page.wait_for_timeout(STEP_MS)
         noise = set(changed(base, await snapshot()))  # tickers, carousels and timers change on their own
+        errors_before_probe = len(errors)
         await set_value(probe, _probe_value(probe["value"]))
         probe_snap, probe_values = await snapshot(), await values()
         await set_value(probe, probe["value"])
         restored, restored_values = await snapshot(), await values()
+        # An error from an ordinary value happens to every visitor, not just on odd input: say so, once.
+        always_crashes = errors[errors_before_probe:]
+        if always_crashes:
+            probe_name = probe["label"] or probe["name"] or probe["id"] or f"field {probe['index'] + 1}"
+            report.problems.append(Problem("crash-any", probe_name, repr(_probe_value(probe["value"])),
+                                           always_crashes[0], probe_name, _probe_value(probe["value"])))
         output_ids = set(changed(base, probe_snap)) - noise
         if not output_ids:
             report.notes.append("number fields found, but nothing on the page changed when they did "
@@ -483,9 +490,10 @@ async def _test_page(page, report: WidgetPageReport) -> None:
                     seen.add((name, "negative"))
                     report.problems.append(Problem("negative", name, entered, f'shows "{negative[:80]}"', name, value,
                                                negative[:40]))
-                if len(errors) > errors_before and (name, "crash") not in seen:
+                new_errors = [e for e in errors[errors_before:] if e not in always_crashes]
+                if new_errors and (name, "crash") not in seen:
                     seen.add((name, "crash"))
-                    report.problems.append(Problem("crash", name, entered, errors[errors_before], name, value))
+                    report.problems.append(Problem("crash", name, entered, new_errors[0], name, value))
                 if page.url != start_url:
                     report.notes.append(f"the page navigated away after {name} was changed; testing stopped")
                     return
@@ -551,6 +559,8 @@ def _demo(url: str, p: Problem) -> Demo:
         caption = f"For {p.value}, this calculator {p.detail}."
     elif p.kind == "crash":
         caption = f'{typed} "{p.field}" crashes the calculator: {p.detail}'
+    elif p.kind == "crash-any":
+        caption = f'Changing "{p.field}" to any value and leaving the field crashes the calculator: {p.detail}'
     else:
         caption = f'{typed} "{p.field}" makes the calculator show "{p.shown}".'
     return Demo(url, caption, highlight=p.shown, field=p.replay_field, value=p.replay_value)
@@ -573,6 +583,8 @@ def widget_findings(reports: list[WidgetPageReport]) -> list[CheckOutcome]:
             problems[p.kind].append(line)
             urls[p.kind].add(report.url)
             demos[p.kind].append(_demo(report.url, p))
+
+    ran["crash"] = not problems["crash-any"]  # "no error on edge cases" would mislead if any value errors
 
     def add(kind: str, check: str, severity: Severity, title: str, detail: str, passed: str) -> None:
         if problems[kind]:
@@ -598,6 +610,11 @@ def widget_findings(reports: list[WidgetPageReport]) -> list[CheckOutcome]:
     add("negative", "calculator-negative", Severity.MEDIUM, "Calculator shows negative amounts",
         "A negative number in a field is accepted and produces a negative amount instead of being rejected.",
         "Calculators never showed negative amounts.")
+    add("crash-any", "calculator-crash-always", Severity.MEDIUM,
+        "Calculator throws a JavaScript error whenever a field is changed",
+        "Even an ordinary value makes the calculator's code throw an error (often when the visitor leaves the "
+        "field), so results can stop updating or show numbers for an old value.",
+        "Ordinary values never made a calculator throw a JavaScript error.")
     add("crash", "calculator-crash", Severity.MEDIUM, "Calculator throws a JavaScript error on unusual input",
         "Changing a field to an unusual value crashes the calculator's code, which can freeze it until the page "
         "is reloaded.",

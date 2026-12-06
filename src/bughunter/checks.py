@@ -294,8 +294,11 @@ def check_external_links(result: CrawlResult) -> CheckOutcome:
 
     broken = []
     unverifiable = 0
+    app_shells = 0
     for link in checked:
-        if link.status in UNVERIFIABLE_STATUSES:
+        if link.app_shell:
+            app_shells += 1  # 404 from the server, but the web app draws its own page in a browser
+        elif link.status in UNVERIFIABLE_STATUSES:
             unverifiable += 1  # e.g. LinkedIn answers bots with 999
         elif link.status in (404, 410) or (link.status is not None and 500 <= link.status < 600):
             broken.append(link)
@@ -305,6 +308,9 @@ def check_external_links(result: CrawlResult) -> CheckOutcome:
             unverifiable += 1
 
     blocked_note = f" ({unverifiable} couldn't be verified because the site blocks automated checks)" if unverifiable else ""
+    if app_shells:
+        blocked_note += (f" ({app_shells} answered 404 but load a web app that shows its own page in a browser, "
+                         "so they weren't counted as broken)")
     if not broken:
         return CheckOutcome("external-links", [], f"{len(checked)} links to other websites were checked and none are broken{blocked_note}.")
 

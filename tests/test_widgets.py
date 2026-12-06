@@ -82,6 +82,11 @@ PAGES = {
     "good.html": CALC.format(title="Good EMI calculator", body=GOOD),
     "server.html": CALC.format(title="Server EMI calculator", body=SERVER),
     "lead.html": LEAD,
+    # Works, but its blur handler throws on every value, like a number formatter given a number.
+    "blur.html": CALC.format(title="Blur-crash EMI calculator", body=GOOD).replace(
+        "calc();\n</script>",
+        "calc();\nfor (const id of ['amt', 'rate', 'yrs']) $(id).addEventListener('blur', () => "
+        "{ const v = num($(id).value); v.replace(',', ''); });\n</script>", 1),
 }
 
 
@@ -129,6 +134,7 @@ def test_nothing_is_ever_submitted(site):
 def test_buggy_calculator_edge_cases_are_found(site):
     report = site[0]["buggy.html"]
     assert {"bad-output", "negative", "crash"} <= kinds(report)
+    assert "crash-any" not in kinds(report)  # ordinary values work; only letters crash it
     evidence = " ".join(p.field + " " + p.value + " " + p.detail for p in report.problems)
     assert "NaN" in evidence or "Infinity" in evidence
     assert "logBadInput" in evidence
@@ -151,6 +157,17 @@ def test_pass_notes_only_claim_checks_that_ran(site):
     lead_only = widget_findings([site[0]["lead.html"]])
     notes = " ".join(o.passed_note for o in lead_only if not o.findings)
     assert "EMI" not in notes  # no EMI calculator there, so no "EMI calculators match" claim
+
+
+def test_error_on_every_value_is_reported_as_such(site):
+    report = site[0]["blur.html"]
+    assert kinds(report) == {"crash-any"}  # one finding, not a "crash on unusual input" per field
+    assert "replace is not a function" in report.problems[0].detail
+    outcomes = widget_findings([report])
+    titles = [f.title for o in outcomes for f in o.findings]
+    assert titles == ["Calculator throws a JavaScript error whenever a field is changed (1)"]
+    notes = " ".join(o.passed_note or "" for o in outcomes)
+    assert "No calculator threw a JavaScript error on edge-case input" not in notes
 
 
 def test_server_side_calculator_is_not_judged(site):
