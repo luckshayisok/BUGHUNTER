@@ -7,6 +7,10 @@ For each chosen page, in a real browser:
   are checked for NaN, Infinity, "undefined", exponent notation, negative amounts and
   JavaScript errors. EMI calculators are also checked against the standard EMI
   formula, and their totals against their own EMI.
+* Calculators against their own page: a home or car loan calculator must accept a typical
+  loan of that kind without changing it to the field's limits; a loan page's fields must
+  not be labelled like an investment calculator's (or the reverse); and a page titled
+  "2 Lakh Loan for 5 Years" must open at that amount and tenure.
 * Forms: phone and email fields that open the wrong keyboard on phones, and fields
   with no label at all. These are read from the HTML; nothing is typed into them.
 
@@ -24,7 +28,7 @@ from __future__ import annotations
 
 import re
 from contextlib import suppress
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from typing import Callable
 
@@ -174,10 +178,31 @@ TOTAL_LABEL = re.compile(r"total (?:amount|payable|payment|repayment)|amount pay
 PHONE_HINT = re.compile(r"phone|mobile|whats ?app|contact (?:no|number)", re.I)
 EMAIL_HINT = re.compile(r"e-?mail", re.I)
 
+# What a page is about, read from its heading, and what its calculator's fields say they are.
+PAGE_LOAN = re.compile(r"\b(?:loans?|emi|mortgage)\b", re.I)
+PAGE_INVEST = re.compile(r"\b(?:sip|lumpsum|mutual funds?|investments?|fd|fixed deposits?|rd|recurring deposits?|"
+                         r"ppf|nps|swp|savings)\b", re.I)
+FIELD_INVEST = re.compile(r"investment|\binvest\b|expected return|return rate|rate of return|\bsip\b|deposit", re.I)
+FIELD_LOAN = re.compile(r"\bloan\b|principal|tenure|interest", re.I)
+
+# A typical loan of each kind (amount in rupees, rate in % a year, tenure in years). A calculator
+# on a page about that kind of loan that can't even hold these values can't help its visitors.
+TYPICAL_LOANS = [
+    (re.compile(r"home loan|housing loan|mortgage|loan against property|\blap\b|property loan", re.I),
+     "home loan", 5_000_000, 8.5, 20),
+    (re.compile(r"\b(?:car|auto) loan", re.I), "car loan", 800_000, 9.5, 5),
+]
+
+# "2 Lakh Loan for 5 Years": the amount and tenure a page's heading promises.
+TITLE_AMOUNT = re.compile(r"(?:₹|rs\.?\s*)?\d+(?:\.\d+)?\s*(?:lakhs?|lacs?|crores?|cr)\b|₹\s*\d[\d,]*", re.I)
+TITLE_TENURE = re.compile(r"(\d+(?:\.\d+)?)\s*(years?|yrs?|months?)\b", re.I)
+TITLE_VAGUE = re.compile(r"\b(?:up ?to|under|below|above|over|max(?:imum)?|min(?:imum)?|from|starting)\b", re.I)
+
 
 @dataclass
 class Problem:
-    kind: str  # bad-output, negative, crash, emi-wrong, totals-wrong
+    # bad-output, negative, crash, crash-any, emi-wrong, totals-wrong, range-too-small, label-mismatch, default-mismatch
+    kind: str
     field: str  # the field changed, or the result checked
     value: str  # the value entered
     detail: str
@@ -198,6 +223,9 @@ class WidgetPageReport:
     submits_blocked: int = 0
     emi_checked: bool = False  # an EMI calculator was found and its maths compared with the formula
     totals_checked: bool = False
+    range_checked: bool = False  # a typical loan for the page's loan type was typed in
+    labels_checked: bool = False  # the page's topic and its fields' labels could both be told
+    defaults_checked: bool = False  # the heading named an amount or tenure to compare with
     error: str | None = None
 
 
@@ -237,11 +265,26 @@ def _close(shown: float, expected: float, slack: float = 2) -> bool:
 
 
 def _rupees(value: float) -> str:
-    return f"₹{value:,.0f}"
+    """Indian digit grouping, as the sites themselves show it: ₹50,00,000."""
+    sign, digits = ("-" if value < 0 else ""), f"{abs(value):.0f}"
+    head, tail = digits[:-3], digits[-3:]
+    groups = []
+    while len(head) > 2:
+        groups.insert(0, head[-2:])
+        head = head[:-2]
+    return "₹" + sign + ",".join(([head] if head else []) + groups + [tail])
+
+
+def _plain(value: float) -> str:
+    """A number as a visitor would type it: 5000000, 8.5 (never 5e+06)."""
+    return f"{value:.0f}" if float(value).is_integer() else f"{value:.4f}".rstrip("0").rstrip(".")
 
 
 def assign_roles(fields: list[dict]) -> dict[str, dict]:
-    """Which field is the loan amount, the interest rate and the tenure (only when unambiguous)."""
+    """Which field is the loan amount, the interest rate and the tenure (only when unambiguous).
+
+    A typed box and its slider often share a label; the box is the one visitors type into.
+    """
     found: dict[str, list[dict]] = defaultdict(list)
     for f in fields:
         hay = " ".join([f.get("label", ""), f.get("name", ""), f.get("id", "")])
@@ -249,7 +292,71 @@ def assign_roles(fields: list[dict]) -> dict[str, dict]:
             if pattern.search(hay):
                 found[role].append(f)
                 break
-    return {role: items[0] for role, items in found.items() if len(items) == 1}
+    roles = {}
+    for role, items in found.items():
+        typed = [f for f in items if f.get("type") != "range"]
+        if len(items) > 1 and typed:
+            items = typed
+        if len(items) == 1:
+            roles[role] = items[0]
+    return roles
+
+
+def _name(f: dict) -> str:
+    return f["label"] or f["name"] or f["id"] or f"field {f['index'] + 1}"
+
+
+def check_labels(heading: str, fields: list[dict]) -> tuple[bool, Problem | None]:
+    """A loan page whose fields are labelled like an investment calculator's, or the reverse."""
+    loan_page, invest_page = bool(PAGE_LOAN.search(heading)), bool(PAGE_INVEST.search(heading))
+    if loan_page == invest_page:  # neither, or both ("SIP vs loan prepayment")
+        return False, None
+    names = [_name(f) for f in fields]
+    invest = [n for n in names if FIELD_INVEST.search(n)]
+    loan = [n for n in names if FIELD_LOAN.search(n)]
+    if not (invest or loan):
+        return False, None
+    wrong, kind = (invest, "an investment") if loan_page else (loan, "a loan")
+    if (loan_page and loan) or (invest_page and invest) or not wrong:
+        return True, None
+    quoted = ", ".join(f'"{n}"' for n in names[:4])
+    return True, Problem("label-mismatch", wrong[0], "", f'the page is "{heading}" but the calculator\'s fields are '
+                         f"{quoted}, the labels of {kind} calculator", shown=wrong[0])
+
+
+def check_defaults(heading: str, roles: dict[str, dict]) -> tuple[bool, Problem | None]:
+    """A heading like "2 Lakh Loan for 5 Years" against the values the calculator opens with."""
+    if not PAGE_LOAN.search(heading) or TITLE_VAGUE.search(heading):
+        return False, None
+    wrong, checked = [], False
+    amount = TITLE_AMOUNT.search(heading)
+    if amount and "principal" in roles:
+        promised, opens = parse_number(amount.group()), parse_number(roles["principal"]["value"])
+        if promised and opens:
+            checked = True
+            if not _close(opens, promised, 1):
+                wrong.append(_rupees(opens))
+    tenure = TITLE_TENURE.search(heading)
+    if tenure and "tenure" in roles:
+        promised = float(tenure.group(1)) * (1 if tenure.group(2).lower().startswith("m") else 12)
+        value = parse_number(roles["tenure"]["value"])
+        if value:
+            months, sure = _tenure_months(roles["tenure"], value)
+            if sure:
+                checked = True
+                if not _close(months, promised, 0.5):
+                    wrong.append(f"{months:g} months")
+    if not wrong:
+        return checked, None
+    return True, Problem("default-mismatch", heading, "", f'the page is "{heading}" but its calculator opens at '
+                         f"{' for '.join(wrong)}", shown=heading[:60])
+
+
+def typical_loan(heading: str) -> tuple[str, float, float, float] | None:
+    for pattern, kind, amount, rate, years in TYPICAL_LOANS:
+        if pattern.search(heading):
+            return kind, amount, rate, years
+    return None
 
 
 def _tenure_months(f: dict, value: float) -> tuple[float, bool]:
@@ -428,9 +535,22 @@ async def _test_page(page, report: WidgetPageReport) -> None:
     def changed(before: dict[str, str], after: dict[str, str]) -> dict[str, str]:
         return {i: t for i, t in after.items() if before.get(i) != t}
 
+    heading = await page.evaluate(
+        "() => { const h = document.querySelector('h1');"
+        " return ((h && h.innerText) || document.title || '').replace(/\\s+/g, ' ').trim(); }")
+
     try:
-        # 1. Find the results: change one field to an ordinary value and see what updates.
         roles = assign_roles(fields)
+        # 0. Does the calculator fit the page it's on? Read-only: labels and opening values.
+        for check, flag in ((lambda: check_labels(heading, fields), "labels_checked"),
+                            (lambda: check_defaults(heading, roles), "defaults_checked")):
+            ran, problem = check()
+            if ran:
+                setattr(report, flag, True)
+            if problem:
+                report.problems.append(problem)
+
+        # 1. Find the results: change one field to an ordinary value and see what updates.
         probe = roles.get("principal") or fields[0]
         base = await snapshot()
         await page.wait_for_timeout(STEP_MS)
@@ -451,7 +571,7 @@ async def _test_page(page, report: WidgetPageReport) -> None:
             report.notes.append("number fields found, but nothing on the page changed when they did "
                                 "(it may need a button press, which this tool never does)")
             return
-        report.fields_tested = [f["label"] or f["name"] or f["id"] or f"field {f['index'] + 1}" for f in fields]
+        report.fields_tested = [_name(f) for f in fields]
         labels = {i: await page.evaluate("(i) => window.__bh.labelNear(i)", i) for i in output_ids}
 
         # 2. Check the maths at the page's own values, and at the probe values.
@@ -470,7 +590,15 @@ async def _test_page(page, report: WidgetPageReport) -> None:
                 report.problems.append(problem)
                 break
 
-        # 3. Edge cases, one field and one value at a time, restoring the field after each.
+        # 3. A typical loan of the page's own kind: does the calculator keep what was typed?
+        typical = typical_loan(heading)
+        if typical and {"principal", "rate", "tenure"} <= roles.keys():
+            report.range_checked = True
+            problem = await _check_range(page, typical, roles, output_ids, labels, set_value, values, snapshot)
+            if problem:
+                report.problems.append(problem)
+
+        # 4. Edge cases, one field and one value at a time, restoring the field after each.
         seen: set[tuple[str, str]] = set()
         for f, name in zip(fields, report.fields_tested):
             for value in _edge_values(f):
@@ -509,10 +637,66 @@ async def _test_page(page, report: WidgetPageReport) -> None:
             report.problems = []
 
 
+async def _check_range(page, typical, roles, output_ids, labels, set_value, values, snapshot) -> Problem | None:
+    """Type a typical loan of the page's kind; report fields that change it, and the EMI then shown."""
+    kind, amount, rate, years = typical
+    plan = []
+    for role, wanted in (("principal", amount), ("rate", rate), ("tenure", None)):
+        f = roles[role]
+        if role == "tenure":
+            in_months = "month" in " ".join([f["label"], f["name"], f["id"]]).lower()
+            wanted = years * 12 if in_months else years
+        plan.append((role, f, wanted))
+    try:
+        for _, f, wanted in plan:
+            await set_value(f, _plain(wanted))
+        now = await values()
+        snap = await snapshot()
+    finally:
+        for _, f, _ in plan:
+            await set_value(f, f["value"])
+
+    changed = []  # (field, what was typed, what it became)
+    for role, f, wanted in plan:
+        got = parse_number(now.get(f["index"], ""))
+        if got is None or not _close(got, wanted, 0.01 * wanted):
+            changed.append((f, wanted, f'"{_name(f)}" from {_shown(role, wanted, f)} to {now.get(f["index"], "") or "empty"}'))
+    if not changed:
+        return None
+
+    asked = f"{_rupees(amount)} at {rate:g}% for {years:g} years"
+    detail = f"a typical {kind} ({asked}) can't be entered: the calculator changes {', '.join(c[2] for c in changed)}"
+    emi_ids = [i for i in output_ids if EMI_LABEL.search(labels.get(i, "")) and "total" not in labels.get(i, "").lower()]
+    shown_emi = parse_number(snap.get(emi_ids[0], "")) if emi_ids else None
+    real = emi(amount, rate, years * 12)
+    if shown_emi and not _close(shown_emi, real):
+        detail += f", and shows an EMI of {_rupees(shown_emi)} instead of {_rupees(real)}"
+    field, typed, _ = changed[0]
+    return Problem("range-too-small", _name(field), asked, detail, _name(field), _plain(typed), shown=_name(field))
+
+
+def _shown(role: str, value: float, f: dict) -> str:
+    if role == "principal":
+        return _rupees(value)
+    if role == "rate":
+        return f"{value:g}%"
+    return f"{value:g} months" if "month" in f["label"].lower() else f"{value:g} years"
+
+
 # ------------------------------------------------------------------ choosing pages
 
 WIDGET_URL_HINTS = ["calculat", "emi", "eligib", "estimat", "afford", "compare", "quote", "pricing", "plan",
                     "apply", "contact", "get-started", "signup", "sign-up"]
+
+
+CALCULATOR_HINTS = ["calculat", "emi", "eligib", "estimat", "afford"]
+COMMON_SLUG_WORDS = {"calculator", "calculators", "calculate", "emi", "online", "for", "the", "of", "and", "in", "to",
+                     "india", "how", "what", "is", "a", "your", "check", "tool", "free"}
+
+
+def _slug_words(url: str) -> set[str]:
+    slug = next((s for s in reversed(url.split("?")[0].split("/")) if s), "")
+    return {w for w in re.split(r"[-_.]+", slug.lower()) if w and not w.isdigit() and w not in COMMON_SLUG_WORDS}
 
 
 def pick_widget_pages(result: CrawlResult, count: int) -> list[str]:
@@ -541,12 +725,32 @@ def pick_widget_pages(result: CrawlResult, count: int) -> list[str]:
             chosen.append(url)
             if len(chosen) >= count:
                 return chosen
+
+    # Sites with dozens of calculators in one section: add more of them, each bringing words not seen
+    # yet, the site's most common ones first ("home", "car", "lakh" before one bank's name), and keep
+    # one place for the homepage.
+    room = count - 1 if result.root_url in candidates and result.root_url not in chosen else count
+    pool = [u for u in candidates if u not in chosen
+            and any(h in u.split("://", 1)[-1].split("/", 1)[-1].lower() for h in CALCULATOR_HINTS)]
+    words = {u: _slug_words(u) for u in pool}
+    freq = Counter(w for ws in words.values() for w in ws)
+    seen_words: set[str] = set().union(*(_slug_words(u) for u in chosen)) if chosen else set()
+    while len(chosen) < room and pool:
+        best = max(pool, key=lambda u: (sum(freq[w] for w in words[u] - seen_words), -len(u)))
+        if not words[best] - seen_words:
+            break
+        chosen.append(best)
+        seen_words |= words[best]
+        pool.remove(best)
     if result.root_url in candidates and result.root_url not in chosen:
         chosen.append(result.root_url)
     return chosen[:count]
 
 
 # ------------------------------------------------------------------ findings
+
+
+PAGE_FIT_KINDS = ("range-too-small", "label-mismatch", "default-mismatch")
 
 
 def _field_key(f: dict) -> str:
@@ -561,6 +765,8 @@ def _demo(url: str, p: Problem) -> Demo:
         caption = f'{typed} "{p.field}" crashes the calculator: {p.detail}'
     elif p.kind == "crash-any":
         caption = f'Changing "{p.field}" to any value and leaving the field crashes the calculator: {p.detail}'
+    elif p.kind in PAGE_FIT_KINDS:
+        caption = p.detail[0].upper() + p.detail[1:] + "."
     else:
         caption = f'{typed} "{p.field}" makes the calculator show "{p.shown}".'
     return Demo(url, caption, highlight=p.shown, field=p.replay_field, value=p.replay_value)
@@ -572,12 +778,17 @@ def widget_findings(reports: list[WidgetPageReport]) -> list[CheckOutcome]:
     urls: dict[str, set[str]] = defaultdict(set)
     demos: dict[str, list[Demo]] = defaultdict(list)
     tested = 0
-    ran = {"emi-wrong": any(r.emi_checked for r in reports), "totals-wrong": any(r.totals_checked for r in reports)}
+    ran = {"emi-wrong": any(r.emi_checked for r in reports), "totals-wrong": any(r.totals_checked for r in reports),
+           "range-too-small": any(r.range_checked for r in reports),
+           "label-mismatch": any(r.labels_checked for r in reports),
+           "default-mismatch": any(r.defaults_checked for r in reports)}
     for report in reports:
         tested += len(report.fields_tested)
         for p in report.problems:
             if p.kind in ("emi-wrong", "totals-wrong"):
                 line = f"{report.url}: {p.field} for {p.value} {p.detail}"
+            elif p.kind in PAGE_FIT_KINDS:
+                line = f"{report.url}: {p.detail}"
             else:
                 line = f"{report.url}: setting '{p.field}' to {p.value} {p.detail}"
             problems[p.kind].append(line)
@@ -591,9 +802,24 @@ def widget_findings(reports: list[WidgetPageReport]) -> list[CheckOutcome]:
             outcomes.append(CheckOutcome(check, [Finding(check, severity, f"{title} ({len(problems[kind])})", detail,
                                                          urls=sorted(urls[kind]), evidence=problems[kind],
                                                          demos=demos[kind][:2])]))
-        elif tested and ran.get(kind, True):
+        elif (tested or kind in PAGE_FIT_KINDS) and ran.get(kind, True):
             outcomes.append(CheckOutcome(check, [], passed))
 
+    add("range-too-small", "calculator-range", Severity.HIGH,
+        "Loan calculator can't hold a typical loan of its own kind",
+        "Typing an ordinary loan for what the page is about gets changed to the fields' limits, so the calculator "
+        "shows the EMI of a different, smaller loan. The visitor gets a wrong number or gives up.",
+        "Home and car loan calculators accepted a typical loan of their kind.")
+    add("label-mismatch", "calculator-labels", Severity.MEDIUM,
+        "Calculator fields are labelled for a different calculator",
+        "The page is about one thing (a loan, say) but its calculator's fields carry another calculator's labels "
+        "(\"Monthly Investment\", \"Expected return rate\"), so visitors can't tell what to type where.",
+        "Calculator field labels match the page they are on.")
+    add("default-mismatch", "calculator-defaults", Severity.MEDIUM,
+        "Calculator opens with values that contradict the page title",
+        "The page promises a specific loan in its heading, but its calculator opens with a different amount or "
+        "tenure, so the first EMI a visitor sees is for the wrong loan.",
+        "Calculators open with the amount and tenure their page heading promises.")
     add("emi-wrong", "calculator-math", Severity.HIGH, "EMI calculator gives the wrong answer",
         "The EMI shown doesn't match the standard reducing-balance formula for the values in the calculator's own "
         "fields. Visitors plan their budget on this number.",

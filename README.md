@@ -47,6 +47,13 @@ Report: reports/example.com-20261205-2101.md
   negative amounts are reported, and so are JavaScript errors.
 - EMI calculators are checked against the standard reducing-balance formula, and their totals
   (total interest, total payable) against their own EMI
+- Calculators against their own page: a home or car loan calculator must accept a typical loan
+  of that kind (₹50 lakh at 8.5% for 20 years; ₹8 lakh at 9.5% for 5 years) without snapping
+  it to small limits; a loan page's fields mustn't carry an investment calculator's labels
+  ("Monthly Investment", "Expected return rate") or the reverse; and a page headed "2 Lakh Loan
+  for 5 Years" must open at that amount and tenure
+- On sites with dozens of calculators, extra calculator pages are spread across loan types
+  (home, car, fixed amounts) rather than taken from one section
 - Read-only form checks: phone fields that open a letter keyboard on phones, email fields
   without the email keyboard, fields with no label
 

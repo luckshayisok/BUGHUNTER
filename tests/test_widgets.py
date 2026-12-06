@@ -7,10 +7,12 @@ import asyncio
 import functools
 import threading
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
 
 import pytest
 
-from bughunter.widgets import emi, parse_number, run_widget_tests, widget_findings
+from bughunter.widgets import (assign_roles, check_defaults, check_labels, emi, parse_number, pick_widget_pages,
+                               run_widget_tests, widget_findings)
 
 CALC = """<!doctype html><html><head><meta charset="utf-8"><title>{title}</title></head><body>
 <h1>{title}</h1>
@@ -82,6 +84,24 @@ PAGES = {
     "good.html": CALC.format(title="Good EMI calculator", body=GOOD),
     "server.html": CALC.format(title="Server EMI calculator", body=SERVER),
     "lead.html": LEAD,
+    # A home loan calculator built from a personal-loan preset: it snaps typed values to small limits.
+    "homeclamp.html": CALC.format(title="Home Loan EMI Calculator", body=GOOD)
+        .replace('value="₹10,00,000"', 'value="₹5,00,000"', 1)
+        .replace("calc();\n</script>",
+                 "calc();\nconst limits = {amt: [50000, 1000000], rate: [12, 28], yrs: [1, 5]};\n"
+                 "for (const [id, [lo, hi]] of Object.entries(limits)) $(id).addEventListener('change', () => "
+                 "{ const v = num($(id).value); $(id).value = String(Math.min(hi, Math.max(lo, isNaN(v) ? lo : v))); "
+                 "calc(); });\n</script>", 1),
+    "homegood.html": CALC.format(title="Home Loan EMI Calculator", body=GOOD),
+    # A loan page carrying a SIP calculator's labels.
+    "siplabels.html": CALC.format(title="Home Loan EMI Calculator", body=GOOD)
+        .replace(">Loan amount<", ">Monthly Investment<", 1)
+        .replace(">Interest rate (% p.a.)<", ">Expected return rate (p.a)<", 1)
+        .replace(">Tenure (years)<", ">Time Period<", 1),
+    # The heading promises ₹2 lakh for 5 years; the calculator opens at ₹3 lakh for 1 year.
+    "preset.html": CALC.format(title="2 Lakh Loan for 5 Years", body=GOOD)
+        .replace('value="₹10,00,000"', 'value="₹3,00,000"', 1)
+        .replace('value="10 years"', 'value="1 years"', 1),
     # Works, but its blur handler throws on every value, like a number formatter given a number.
     "blur.html": CALC.format(title="Blur-crash EMI calculator", body=GOOD).replace(
         "calc();\n</script>",
@@ -168,6 +188,84 @@ def test_error_on_every_value_is_reported_as_such(site):
     assert titles == ["Calculator throws a JavaScript error whenever a field is changed (1)"]
     notes = " ".join(o.passed_note or "" for o in outcomes)
     assert "No calculator threw a JavaScript error on edge-case input" not in notes
+
+
+def test_home_loan_calculator_that_snaps_to_small_limits(site):
+    report = site[0]["homeclamp.html"]
+    assert report.range_checked
+    assert kinds(report) == {"range-too-small"}
+    detail = report.problems[0].detail
+    assert "typical home loan (₹50,00,000 at 8.5% for 20 years)" in detail
+    assert '"Loan amount" from ₹50,00,000 to 1000000' in detail
+    assert '"Interest rate (% p.a.)" from 8.5% to 12' in detail
+    assert '"Tenure (years)" from 20 years to 5' in detail
+    # ₹10L at 12% for 5 years is what it then shows; the loan typed in costs ₹43,391 a month.
+    assert "shows an EMI of ₹22,244 instead of ₹43,391" in detail
+
+
+def test_home_loan_calculator_with_room_passes(site):
+    report = site[0]["homegood.html"]
+    assert report.range_checked and report.labels_checked
+    assert report.problems == []
+
+
+def test_loan_page_with_investment_labels(site):
+    report = site[0]["siplabels.html"]
+    assert kinds(report) == {"label-mismatch"}
+    assert '"Monthly Investment"' in report.problems[0].detail
+    assert "labels of an investment calculator" in report.problems[0].detail
+
+
+def test_calculator_opening_values_must_match_the_heading(site):
+    report = site[0]["preset.html"]
+    assert report.defaults_checked
+    assert kinds(report) == {"default-mismatch"}
+    assert 'the page is "2 Lakh Loan for 5 Years" but its calculator opens at ₹3,00,000 for 12 months' \
+        in report.problems[0].detail
+
+
+def test_page_fit_findings_and_pass_notes(site):
+    outcomes = widget_findings(list(site[0].values()))
+    titles = {f.title for o in outcomes for f in o.findings}
+    assert "Loan calculator can't hold a typical loan of its own kind (1)" in titles
+    assert "Calculator fields are labelled for a different calculator (1)" in titles
+    assert "Calculator opens with values that contradict the page title (1)" in titles
+    good_only = widget_findings([site[0]["homegood.html"]])
+    notes = " ".join(o.passed_note or "" for o in good_only)
+    assert "Home and car loan calculators accepted a typical loan of their kind." in notes
+    assert "match the page they are on" in notes
+    assert "amount and tenure their page heading promises" not in notes  # its heading names none
+
+
+def test_label_and_default_rules():
+    loan = [{"label": "Loan amount", "name": "", "id": "", "index": 0, "value": "₹5,00,000", "type": "text"},
+            {"label": "Tenure (Months)", "name": "", "id": "", "index": 1, "value": "60", "type": "text"}]
+    fd = [{"label": "Deposit amount", "name": "", "id": "", "index": 0, "value": "1,00,000", "type": "text"},
+          {"label": "Interest rate", "name": "", "id": "", "index": 1, "value": "7", "type": "text"}]
+    assert check_labels("Fixed Deposit Calculator", fd) == (True, None)  # FDs have interest rates too
+    assert check_labels("Home Loan EMI Calculator", loan) == (True, None)
+    assert check_labels("Loan vs SIP: which first?", loan) == (False, None)  # about both
+    roles = assign_roles(loan)
+    assert check_defaults("5 Lakh Loan for 5 Years", roles) == (True, None)
+    assert check_defaults("Home loans up to 5 crore", roles) == (False, None)  # a limit, not a promise
+    assert check_defaults("Personal Loan EMI Calculator", roles) == (False, None)
+    # A typed box and its slider share a label: the box is the amount field.
+    slider = {**loan[0], "index": 2, "type": "range"}
+    assert assign_roles(loan + [slider])["principal"]["index"] == 0
+
+
+def test_many_calculators_are_spread_across_loan_types():
+    base = "https://bank.test/"
+    paths = ["", "emi-calculator/"] + [f"emi-calculator/{s}/" for s in (
+        "hdb-emi-calculator", "ubi-emi-calculator", "sbi-home-loan-calculator", "pnb-home-loan-calculator",
+        "bob-home-loan-calculator", "home-loan-emi-calculator", "car-loan-emi-calculator", "icici-car-loan-calculator",
+        "2-lakh-loan-for-5-years", "3-lakh-loan-for-5-years", "4-lakh-loan-emi-calculator")]
+    pages = {base + p: SimpleNamespace(url=base + p, final_url=base + p, fetched=True, broken=False, is_html=True)
+             for p in paths}
+    chosen = pick_widget_pages(SimpleNamespace(pages=pages, root_url=base), 6)
+    assert len(chosen) == 6 and chosen[-1] == base  # the homepage keeps its place
+    slugs = " ".join(chosen)
+    assert "home-loan" in slugs and "car-loan" in slugs and "lakh" in slugs
 
 
 def test_server_side_calculator_is_not_judged(site):
