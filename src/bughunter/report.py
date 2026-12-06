@@ -38,6 +38,9 @@ def coverage(report: AuditReport) -> dict:
         "external_links_found": len(external),
         "external_links_checked": sum(1 for link in external if link.checked),
         "browser_pages": len(report.browser_urls),
+        "widget_pages": len(report.widget_urls),
+        "widget_fields_tested": report.widget_fields_tested,
+        "widget_requests_blocked": report.widget_requests_blocked,
         "ai_model": report.ai_model,
         "ai_pages_reviewed": len(report.ai_pages),
         "ai_calls": report.ai_calls,
@@ -98,6 +101,14 @@ def to_markdown(report: AuditReport) -> str:
         out += [f"  - {url}" for url in report.browser_urls]
     if report.browser_note:
         out.append(f"- {report.browser_note}")
+    if report.widget_urls:
+        out.append(f"- Tested calculators and forms on {len(report.widget_urls)} pages: "
+                   f"{report.widget_fields_tested} number fields got edge-case values (0, negative, empty, letters, "
+                   "huge). Nothing was clicked or submitted, personal fields were never touched, and "
+                   f"{report.widget_requests_blocked} non-GET requests the pages tried to send were blocked.")
+        out += [f"  - {url}" for url in report.widget_urls]
+    for note in report.widget_notes:
+        out.append(f"- {note}")
     if report.ai_model:
         out.append(f"- AI review ({report.ai_model}) read {len(report.ai_pages)} pages in {report.ai_calls} calls "
                    f"using {report.ai_tokens:,} tokens.")
@@ -108,8 +119,8 @@ def to_markdown(report: AuditReport) -> str:
             out.append(f"  - Could not review {failure}")
     if report.ai_note:
         out.append(f"- {report.ai_note}")
-    out.append("- Not tested: forms, logins, checkout and anything behind a sign-in. "
-               "This tool only reads pages; it never clicks, types into or submits anything.")
+    out.append("- Not tested: submitting forms, logins, checkout and anything behind a sign-in. "
+               "This tool never clicks, presses keys or submits anything.")
     out.append("")
     return "\n".join(out)
 
@@ -125,6 +136,8 @@ def to_json(report: AuditReport) -> str:
             "passed": report.passed,
             "browser_pages": report.browser_urls,
             "browser_note": report.browser_note,
+            "widget_pages": report.widget_urls,
+            "widget_notes": report.widget_notes,
             "ai_pages": report.ai_pages,
             "ai_note": report.ai_note,
         },

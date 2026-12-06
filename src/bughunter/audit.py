@@ -13,6 +13,7 @@ from .crawler import Crawler, CrawlResult, site_key
 from .llm import LLMClient, LLMConfig, LLMError
 from .models import CheckOutcome, Finding
 from .sampling import pick_browser_pages
+from .widgets import pick_widget_pages, run_widget_tests, widget_findings
 
 
 @dataclass
@@ -24,6 +25,10 @@ class AuditReport:
     crawl: CrawlResult
     browser_urls: list[str] = field(default_factory=list)
     browser_note: str | None = None  # why browser checks were skipped, if they were
+    widget_urls: list[str] = field(default_factory=list)
+    widget_fields_tested: int = 0
+    widget_notes: list[str] = field(default_factory=list)
+    widget_requests_blocked: int = 0
     outcomes: list[CheckOutcome] = field(default_factory=list)
     ai_model: str | None = None
     ai_pages: list[str] = field(default_factory=list)
@@ -48,6 +53,7 @@ async def run_audit(
     *,
     max_pages: int = 300,
     browser_pages: int = 6,
+    widget_pages: int = 4,
     check_external: bool = True,
     concurrency: int = 4,
     delay: float = 0.25,
@@ -85,6 +91,22 @@ async def run_audit(
             report.browser_urls = []
     else:
         report.browser_note = "Browser checks were turned off (--browser-pages 0)."
+
+    if widget_pages > 0 and not (report.browser_note and "skipped" in report.browser_note):
+        report.widget_urls = pick_widget_pages(crawl, widget_pages)
+        try:
+            widget_reports = await run_widget_tests(report.widget_urls, progress)
+            report.outcomes += widget_findings(widget_reports)
+            report.widget_fields_tested = sum(len(r.fields_tested) for r in widget_reports)
+            report.widget_requests_blocked = sum(len(r.blocked_requests) for r in widget_reports)
+            for r in widget_reports:
+                report.widget_notes += [f"{r.url}: {note}" for note in r.notes]
+                if r.error:
+                    report.widget_notes.append(f"{r.url}: could not be tested ({r.error})")
+        except Exception as exc:
+            first_line = str(exc).strip().splitlines()[0] if str(exc).strip() else type(exc).__name__
+            report.widget_notes.append(f"Calculator and form checks were skipped: {first_line}")
+            report.widget_urls = []
 
     if ai is not None and ai_pages > 0:
         async with LLMClient(ai) as client:

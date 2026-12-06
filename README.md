@@ -41,6 +41,15 @@ Report: reports/example.com-20261205-2101.md
 - On a 375px phone: sideways scrolling (with the element causing it), missing viewport tag,
   and fixed bars covering too much of the screen
 
+**Calculators and forms (real browser, calculator-like pages first)**
+- Edge cases: each number field is set to 0, a negative number, nothing, letters and a huge
+  number, one at a time. Results showing NaN, Infinity, `undefined`, scientific notation or
+  negative amounts are reported, and so are JavaScript errors.
+- EMI calculators are checked against the standard reducing-balance formula, and their totals
+  (total interest, total payable) against their own EMI
+- Read-only form checks: phone fields that open a letter keyboard on phones, email fields
+  without the email keyboard, fields with no label
+
 **Page text (no AI needed)**
 - Raw source code printed on the page (e.g. a widget whose `<script>` tags a CMS stripped)
 - Leaked placeholders: `NaN`, `undefined`, `null`, `{{price}}`, `[object Object]`, `₹∞`
@@ -69,8 +78,14 @@ OpenAI-compatible server with `--ai-base-url http://host:8000/v1 --ai-model name
 
 ## Safety rules
 
-- **Read-only.** It only sends GET/HEAD requests and loads pages. It never clicks, types into
-  or submits anything, so it can't create accounts, send forms or place orders.
+- **Never submits anything.** The crawler only sends GET/HEAD requests. In the browser, every
+  request other than GET is blocked at the network level, and form submission, `form.submit()`,
+  `requestSubmit()` and `window.open` are disabled before the page's scripts run, so it can't
+  create accounts, send forms or place orders.
+- **Never clicks or presses keys.** Calculator tests only change the values of number fields.
+  Personal fields (name, phone, email, PAN, OTP, address, PIN code, card, search) are never
+  touched. A calculator that asks the server for its results isn't judged, because the blocking
+  could cause what it shows.
 - **Polite.** It respects robots.txt (including `Crawl-delay`), spaces out requests
   (`--delay`, default 0.25s) and caps parallel requests (`--concurrency`, default 4).
 
@@ -90,6 +105,7 @@ bughunter audit https://example.com                 # defaults: 300 pages, 6 in 
 bughunter audit example.com --max-pages 1000 --browser-pages 10
 bughunter audit example.com --browser-pages 0       # crawl checks only, no browser
 bughunter audit example.com --no-external           # skip links to other websites
+bughunter audit example.com --widget-pages 0        # skip calculator and form tests
 ```
 
 Each run writes a Markdown report for people and a JSON report for tools to `./reports`.
@@ -102,12 +118,14 @@ pytest
 
 The tests crawl a fake site with planted bugs (no network access) and check that each one is
 reported, and that known false positives (bot blocks, cancelled requests, titles streamed
-into `<body>`) are not.
+into `<body>`) are not. Calculator tests run real Chromium against local buggy, wrong, correct
+and server-side calculators and a self-submitting lead form, and the local server confirms it
+never received a single submission.
 
 ## Roadmap
 
 1. ~~Crawler and basic checks~~ (done)
 2. ~~AI review of page content: typos, contradictions between pages, suspicious numbers~~ (done)
-3. Edge-case testing of calculators and forms, without ever submitting them
+3. ~~Edge-case testing of calculators and forms, without ever submitting them~~ (done)
 4. Automatic screen recording of each bug, with captions
 5. MCP server (`audit_site(url)`) and a simple web UI

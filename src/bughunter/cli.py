@@ -23,6 +23,8 @@ def _build_parser() -> argparse.ArgumentParser:
     audit.add_argument("--max-pages", type=int, default=300, help="most internal URLs to check (default 300)")
     audit.add_argument("--browser-pages", type=int, default=6,
                        help="pages to open in a real browser; 0 skips browser checks (default 6)")
+    audit.add_argument("--widget-pages", type=int, default=4,
+                       help="pages whose calculators and forms get edge-case tests; 0 skips them (default 4)")
     audit.add_argument("--no-external", action="store_true", help="don't check links to other websites")
     audit.add_argument("--concurrency", type=int, default=4, help="parallel requests (default 4)")
     audit.add_argument("--delay", type=float, default=0.25,
@@ -71,6 +73,7 @@ def main(argv: list[str] | None = None) -> int:
             args.url,
             max_pages=args.max_pages,
             browser_pages=args.browser_pages,
+            widget_pages=args.widget_pages,
             check_external=not args.no_external,
             concurrency=args.concurrency,
             delay=args.delay,
