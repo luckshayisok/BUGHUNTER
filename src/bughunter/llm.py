@@ -15,6 +15,7 @@ import asyncio
 import json
 import os
 import random
+import re
 import time
 from dataclasses import dataclass, field
 
@@ -28,6 +29,8 @@ PRESETS = {
     "openai": ("https://api.openai.com/v1", "OPENAI_API_KEY", "gpt-5-mini"),
 }
 MAX_WAIT_S = 90  # longer waits than this mean a quota is used up, not a short burst limit
+MAX_RATE_LIMIT_WAITS = 15  # short rate-limit pauses allowed per request, on top of error retries
+REPLY_TOKEN_ALLOWANCE = 3000  # tokens a reply may use, for pacing against per-minute token limits
 
 
 class LLMError(Exception):
@@ -47,7 +50,8 @@ class LLMConfig:
     concurrency: int = 2
     min_interval: float = 0.5  # seconds between request starts
     timeout: float = 120.0
-    max_retries: int = 5
+    max_retries: int = 5  # retries for errors and unreadable replies
+    max_completion_tokens: int = 6000
 
     @classmethod
     def from_preset(cls, provider: str, model: str | None = None, base_url: str | None = None) -> "LLMConfig":
@@ -79,6 +83,9 @@ class LLMClient:
         self._sem = asyncio.Semaphore(config.concurrency)
         self._lock = asyncio.Lock()
         self._next_start = 0.0
+        self._blocked_until = 0.0  # after a 429, every request waits until then, not just the one that hit it
+        self._tokens_left: float | None = None  # per-minute token budget, from rate-limit headers
+        self._tokens_reset_at = 0.0
         headers = {"Authorization": f"Bearer {config.api_key}"} if config.api_key else {}
         self._client = httpx.AsyncClient(base_url=config.base_url, headers=headers,
                                          timeout=config.timeout, transport=transport)
@@ -96,19 +103,37 @@ class LLMClient:
     def label(self) -> str:
         return f"{self.config.model} via {self.config.provider}"
 
-    async def _pace(self) -> None:
+    async def _pace(self, tokens_needed: int) -> None:
+        """Space out request starts, and wait when the per-minute token budget is too low."""
         async with self._lock:
             now = time.monotonic()
-            if self._next_start > now:
-                await asyncio.sleep(self._next_start - now)
-                now = self._next_start
-            self._next_start = now + self.config.min_interval
+            start = max(now, self._next_start, self._blocked_until)
+            if self._tokens_left is not None and self._tokens_left < tokens_needed and self._tokens_reset_at > start:
+                start = self._tokens_reset_at  # the budget refills then
+                self._tokens_left = None
+            if start > now:
+                await asyncio.sleep(start - now)
+            if self._tokens_left is not None:
+                self._tokens_left -= tokens_needed  # reserve, so a parallel request doesn't count the same tokens
+            self._next_start = start + self.config.min_interval
+
+    def _read_limits(self, resp: httpx.Response) -> None:
+        """Groq and OpenAI report the remaining per-minute token budget in response headers."""
+        left = resp.headers.get("x-ratelimit-remaining-tokens")
+        reset = _parse_duration(resp.headers.get("x-ratelimit-reset-tokens"))
+        if left is None or reset is None:
+            return
+        try:
+            self._tokens_left = float(left)
+        except ValueError:
+            return
+        self._tokens_reset_at = time.monotonic() + reset + 0.5
 
     def _body(self, system: str, user: str, schema: dict, name: str, effort: str | None) -> dict:
         body: dict = {
             "model": self.config.model,
             "temperature": 0,
-            "max_completion_tokens": 8000,
+            "max_completion_tokens": self.config.max_completion_tokens,
         }
         if self._strict_schema:
             body["messages"] = [{"role": "system", "content": system}, {"role": "user", "content": user}]
@@ -130,25 +155,33 @@ class LLMClient:
     async def json(self, system: str, user: str, schema: dict, name: str, effort: str | None = "low") -> dict:
         """Ask for a JSON object that matches `schema`. Retries rate limits and malformed replies."""
         last_error = "no attempts made"
-        for attempt in range(self.config.max_retries + 1):
-            await self._pace()
+        tokens_needed = (len(system) + len(user)) // 3 + REPLY_TOKEN_ALLOWANCE
+        attempt = rate_limit_waits = 0
+        while attempt <= self.config.max_retries:
+            await self._pace(tokens_needed)
             async with self._sem:
                 try:
                     resp = await self._client.post("/chat/completions", json=self._body(system, user, schema, name, effort))
                 except httpx.HTTPError as exc:
                     last_error = f"{type(exc).__name__}: {exc}"
                     await asyncio.sleep(min(2 ** attempt, 30))
+                    attempt += 1
                     continue
+            self._read_limits(resp)
 
             if resp.status_code in (429, 503):
-                wait = _retry_after(resp, attempt)
+                wait = _retry_after(resp, rate_limit_waits)
                 if wait > MAX_WAIT_S:
                     raise QuotaExhausted(f"{self.config.provider} rate limit: retry in {wait:.0f}s ({_error_text(resp)})")
                 last_error = f"HTTP {resp.status_code}"
-                await asyncio.sleep(wait)
+                rate_limit_waits += 1
+                if rate_limit_waits > MAX_RATE_LIMIT_WAITS:
+                    break
+                self._blocked_until = max(self._blocked_until, time.monotonic() + wait)
                 continue
             if resp.status_code == 400 and self._strict_schema and _schema_unsupported(resp):
                 self._strict_schema = False  # fall back to JSON mode for the rest of the run
+                attempt += 1
                 continue
             if resp.status_code >= 400:
                 text = _error_text(resp)
@@ -160,6 +193,7 @@ class LLMClient:
                 if resp.status_code < 500 and "json" not in text.lower():
                     raise LLMError(last_error)
                 await asyncio.sleep(min(2 ** attempt, 30))
+                attempt += 1
                 continue
 
             data = resp.json()
@@ -172,6 +206,7 @@ class LLMClient:
                 return _parse_json(content)
             except (KeyError, IndexError, ValueError) as exc:
                 last_error = f"unreadable reply ({exc})"
+                attempt += 1
                 continue
         raise LLMError(f"{self.config.provider} request failed after retries: {last_error}")
 
@@ -184,6 +219,20 @@ def _retry_after(resp: httpx.Response, attempt: int) -> float:
         except ValueError:
             pass
     return min(2 ** attempt, 30) + random.uniform(0, 1)
+
+
+def _parse_duration(text: str | None) -> float | None:
+    """Groq-style durations: "7.66s", "1m2.5s", "120ms", "2h3m"."""
+    if not text:
+        return None
+    parts = re.findall(r"(\d+(?:\.\d+)?)(ms|h|m|s)", text)
+    if not parts:
+        try:
+            return float(text)
+        except ValueError:
+            return None
+    scale = {"ms": 0.001, "s": 1, "m": 60, "h": 3600}
+    return sum(float(n) * scale[unit] for n, unit in parts)
 
 
 def _error_text(resp: httpx.Response) -> str:

@@ -139,3 +139,12 @@ def test_placeholder_text_is_found():
     outcome = check_placeholder_text(make_result(pages))
     finding = outcome.findings[0]
     assert finding.urls == [ROOT, ROOT + "a"]  # plain-English "undefined" is not flagged
+
+
+def test_contradiction_titles_never_show_internal_claim_numbers():
+    from bughunter.ai_review import _clean_summary
+
+    assert _clean_summary("Disbursed ₹9,000 Cr in claim 1 versus ₹18,000 Cr+ in claim 17.") == \
+        "Disbursed ₹9,000 Cr versus ₹18,000 Cr+"
+    assert _clean_summary("SBI is 7.25% [3] but 7.50% [8]") == "SBI is 7.25% but 7.50%"
+    assert _clean_summary("Approval in 48 hours vs 7 days") == "Approval in 48 hours vs 7 days"

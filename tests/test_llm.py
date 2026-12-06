@@ -72,3 +72,48 @@ def test_bad_key_is_a_clear_error():
 def test_api_key_never_appears_in_repr():
     config = LLMConfig("groq", "https://x/v1", "m", api_key="secret-value")
     assert "secret-value" not in repr(config)
+
+
+def test_many_short_rate_limits_do_not_use_up_error_retries():
+    calls = []
+
+    def handler(request):
+        calls.append(1)
+        if len(calls) <= 8:  # more 429s than max_retries (5)
+            return httpx.Response(429, headers={"retry-after": "0"}, json={"error": {"message": "TPM limit"}})
+        return reply('{"ok": true}')
+
+    result, _ = ask(handler)
+    assert result == {"ok": True}
+    assert len(calls) == 9
+
+
+def test_waits_for_token_budget_from_rate_limit_headers():
+    import time
+
+    calls = []
+
+    def handler(request):
+        calls.append(time.monotonic())
+        # Almost no tokens left this minute; the budget refills in 0.4s.
+        return httpx.Response(200, headers={"x-ratelimit-remaining-tokens": "10", "x-ratelimit-reset-tokens": "0.4s"},
+                              json={"choices": [{"message": {"content": '{"ok": true}'}}], "usage": {}})
+
+    config = LLMConfig("test", "https://llm.test/v1", "m", api_key="k", min_interval=0)
+
+    async def go():
+        async with LLMClient(config, transport=httpx.MockTransport(handler)) as client:
+            await client.json("s", "u", SCHEMA, "check")
+            await client.json("s", "u", SCHEMA, "check")
+
+    asyncio.run(go())
+    assert calls[1] - calls[0] >= 0.4  # the second call waited for the budget to refill
+
+
+def test_parse_rate_limit_durations():
+    from bughunter.llm import _parse_duration
+
+    assert _parse_duration("7.66s") == 7.66
+    assert _parse_duration("1m2.5s") == 62.5
+    assert _parse_duration("120ms") == 0.12
+    assert _parse_duration(None) is None

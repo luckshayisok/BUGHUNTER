@@ -26,7 +26,7 @@ from .models import CheckOutcome, Finding, Severity
 from .sampling import pick_pages_about, round_robin
 
 MAX_PAGE_CHARS = 12_000
-MIN_PAGE_CHARS = 200
+MIN_PAGE_CHARS = 80
 MIN_SITE_WIDE_CHARS = 40
 MAX_FACTS_PER_JUDGE_CALL = 60
 MAX_JUDGE_GROUPS = 25
@@ -100,12 +100,18 @@ Report only real, specific problems, using these kinds:
 - misleading: a claim most visitors would misread in a way that hurts them.
 
 Do not report style preferences, heading capitalisation, marketing tone, missing information, SEO advice, or anything you are not sure about. When in doubt, leave it out: an empty list is a good answer for a clean page.
+
+These are normal page structure, never bugs:
+- initials shown before a person's name (an avatar placeholder: "AP" on one line, "Anish Patil" on the next)
+- repeated items in tickers, carousels and marquees (they loop, so their items appear twice in the text)
+- a sentence or heading that continues on the next line
+- official names, abbreviations and industry jargon that look odd but are correct (e.g. "TU CIBIL" for TransUnion CIBIL, "p.a.", "NBFC", "LTV")
 "quote" must be copied exactly from the page text: a short span of 3 to 15 words that contains the problem. "confidence" is "high" only when you are certain it is a bug.
 
 Also list up to 25 checkable facts: claims with a specific number that should be identical everywhere on the site, such as interest rates, fees, prices, durations ("sanctioned in 48 hours"), counts ("80+ lenders") and percentages. For each fact give:
 - entity: who or what it is about, e.g. "HDFC Bank", or the company's own name for claims about itself
 - aliases: other names this page uses for the same entity, e.g. ["HDFC"]
-- claim: what the number measures, e.g. "home loan starting interest rate"
+- claim: what the number measures, including its period or scope when the page states one, e.g. "home loan starting interest rate", "loans disbursed in FY26", "total loans disbursed to date"
 - value: the number only, e.g. "8.00" (for a range, the lower end)
 - unit: e.g. "%", "₹", "hours", "days", "lenders"
 - quote: the exact text the fact comes from"""
@@ -120,8 +126,9 @@ Report a contradiction only when two or more claims are about the same thing (sa
 - different customer types, tenures, loan sizes or time periods
 - a range and a value inside it (7.25%–8.5% and "from 7.25%")
 - different metrics that only look alike (processing fee vs interest rate)
+- a figure for one period and a running total ("₹9,000 Cr disbursed in FY26" vs "₹18,000 Cr+ disbursed"); when a quote doesn't say its period or scope, don't assume it matches another claim
 Be strict: report only what a careful human would agree is a real inconsistency a visitor could notice.
-For each contradiction give the ids involved, a one-sentence summary naming the values, the impact on visitors, and a severity (high when it concerns money such as rates, fees or prices shown prominently)."""
+For each contradiction give the ids involved, a one-sentence summary for a visitor that names the thing and both values (e.g. "Lowest home loan rate is 8.10% on the homepage but 8.40% on the rates page"; never mention claim ids or numbers in brackets), the impact on visitors, and a severity (high when it concerns money such as rates, fees or prices shown prominently)."""
 
 
 # --------------------------------------------------------------------- types
@@ -351,6 +358,15 @@ def _issue_findings(issues: list[Issue], root_url: str) -> list[Finding]:
     return findings
 
 
+CLAIM_REF = re.compile(r"\s*\b(?:in |from |see )?(?:claims?|ids?|facts?)\s*#?\s*\d+(?:\s*(?:and|,|&)\s*\d+)*\b|\s*\[\d+\]", re.I)
+
+
+def _clean_summary(summary: str) -> str:
+    """Remove internal claim numbers ("in claim 17", "[3]") the model sometimes leaves in."""
+    cleaned = re.sub(r"\(\s*\)", "", CLAIM_REF.sub("", summary.strip()))
+    return re.sub(r"\s+([,.;])", r"\1", " ".join(cleaned.split())).rstrip(".")
+
+
 def _contradiction_findings(items: list[dict], facts: list[Fact]) -> list[Finding]:
     findings = []
     for item in items:
@@ -358,7 +374,7 @@ def _contradiction_findings(items: list[dict], facts: list[Fact]) -> list[Findin
         severity = {"high": Severity.HIGH, "medium": Severity.MEDIUM}.get(item.get("severity"), Severity.LOW)
         findings.append(Finding(
             "ai-cross-page-contradiction", severity,
-            f"Contradiction: {item.get('summary', '').strip()}",
+            f"Contradiction: {_clean_summary(item.get('summary', ''))}",
             (item.get("impact", "").strip() or "Visitors see different values for the same thing.") + AI_NOTE,
             urls=sorted({facts[i].url for i in ids}),
             evidence=[f'{facts[i].source}: "{facts[i].quote}"' for i in ids],
