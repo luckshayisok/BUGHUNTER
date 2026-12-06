@@ -29,7 +29,7 @@ from dataclasses import dataclass, field
 from typing import Callable
 
 from .crawler import CrawlResult, site_key
-from .models import CheckOutcome, Finding, Severity
+from .models import CheckOutcome, Demo, Finding, Severity
 from .sampling import _final
 
 SETTLE_MS = 1_500
@@ -181,6 +181,10 @@ class Problem:
     field: str  # the field changed, or the result checked
     value: str  # the value entered
     detail: str
+    # To replay it in the bug video: which field to type what into, and what to outline after.
+    replay_field: str = ""
+    replay_value: str | None = None
+    shown: str = ""
 
 
 @dataclass
@@ -334,6 +338,16 @@ def _probe_value(current: str) -> str:
     return f"{new:.2f}".rstrip("0").rstrip(".")
 
 
+def _bad_part(text: str) -> str:
+    """The broken bit to outline: "₹∞" rather than the whole results panel."""
+    m = BAD_OUTPUT.search(text)
+    if not m:
+        return text[:40]
+    start = max(0, text.rfind(" ", 0, m.start()) + 1)
+    end = text.find(" ", m.end())
+    return text[start:end if end != -1 else len(text)]
+
+
 def _edge_values(f: dict) -> list[str]:
     values = ["0", "-5", "", "99999999999"]
     if f["type"] == "text":
@@ -442,6 +456,10 @@ async def _test_page(page, report: WidgetPageReport) -> None:
             report.totals_checked |= totals_ran
             problem = emi_problem or totals_problem
             if problem:
+                problem.shown = problem.field  # outline the result's label, e.g. "Monthly EMI"
+                if snap is probe_snap:
+                    problem.replay_field, problem.replay_value = report.fields_tested[fields.index(probe)], \
+                        _probe_value(probe["value"])
                 report.problems.append(problem)
                 break
 
@@ -459,13 +477,15 @@ async def _test_page(page, report: WidgetPageReport) -> None:
                 entered = repr(value) if value else "empty"
                 if bad and (name, "bad-output") not in seen:
                     seen.add((name, "bad-output"))
-                    report.problems.append(Problem("bad-output", name, entered, f'shows "{bad[:80]}"'))
+                    report.problems.append(Problem("bad-output", name, entered, f'shows "{bad[:80]}"', name, value,
+                                               _bad_part(bad)))
                 elif negative and (name, "negative") not in seen:
                     seen.add((name, "negative"))
-                    report.problems.append(Problem("negative", name, entered, f'shows "{negative[:80]}"'))
+                    report.problems.append(Problem("negative", name, entered, f'shows "{negative[:80]}"', name, value,
+                                               negative[:40]))
                 if len(errors) > errors_before and (name, "crash") not in seen:
                     seen.add((name, "crash"))
-                    report.problems.append(Problem("crash", name, entered, errors[errors_before]))
+                    report.problems.append(Problem("crash", name, entered, errors[errors_before], name, value))
                 if page.url != start_url:
                     report.notes.append(f"the page navigated away after {name} was changed; testing stopped")
                     return
@@ -525,10 +545,22 @@ def _field_key(f: dict) -> str:
     return f"{f['tag']}[name={f['name']!r}]" if f["name"] else f"{f['tag']}#{f['id']}" if f["id"] else f"{f['tag']} '{f['label']}'"
 
 
+def _demo(url: str, p: Problem) -> Demo:
+    typed = "Clearing" if p.replay_value == "" else f'Typing "{p.replay_value}" in'
+    if p.kind in ("emi-wrong", "totals-wrong"):
+        caption = f"For {p.value}, this calculator {p.detail}."
+    elif p.kind == "crash":
+        caption = f'{typed} "{p.field}" crashes the calculator: {p.detail}'
+    else:
+        caption = f'{typed} "{p.field}" makes the calculator show "{p.shown}".'
+    return Demo(url, caption, highlight=p.shown, field=p.replay_field, value=p.replay_value)
+
+
 def widget_findings(reports: list[WidgetPageReport]) -> list[CheckOutcome]:
     outcomes: list[CheckOutcome] = []
     problems: dict[str, list[str]] = defaultdict(list)
     urls: dict[str, set[str]] = defaultdict(set)
+    demos: dict[str, list[Demo]] = defaultdict(list)
     tested = 0
     ran = {"emi-wrong": any(r.emi_checked for r in reports), "totals-wrong": any(r.totals_checked for r in reports)}
     for report in reports:
@@ -540,11 +572,13 @@ def widget_findings(reports: list[WidgetPageReport]) -> list[CheckOutcome]:
                 line = f"{report.url}: setting '{p.field}' to {p.value} {p.detail}"
             problems[p.kind].append(line)
             urls[p.kind].add(report.url)
+            demos[p.kind].append(_demo(report.url, p))
 
     def add(kind: str, check: str, severity: Severity, title: str, detail: str, passed: str) -> None:
         if problems[kind]:
             outcomes.append(CheckOutcome(check, [Finding(check, severity, f"{title} ({len(problems[kind])})", detail,
-                                                         urls=sorted(urls[kind]), evidence=problems[kind])]))
+                                                         urls=sorted(urls[kind]), evidence=problems[kind],
+                                                         demos=demos[kind][:2])]))
         elif tested and ran.get(kind, True):
             outcomes.append(CheckOutcome(check, [], passed))
 

@@ -63,6 +63,22 @@ Report: reports/example.com-20261205-2101.md
 - Anti-hallucination: every issue and fact must quote the page, and quotes are checked against
   the real text. Anything the model made up is dropped and counted in the report.
 
+## Bug videos
+
+```
+bughunter audit https://example.com --video            # audit, then record the video
+bughunter video reports/example.com-20261206-1900.json  # or record from a saved report
+bughunter video reports/....json --signature "Found by Asha · asha@example.com" --video-scenes 6
+```
+
+One continuous screen recording, most severe bugs first: a title card, then each bug (the page
+opens, the exact text or link is outlined in red, a caption explains the problem, and for
+calculator bugs the value is typed in first so you see the result break), then a summary card.
+Captions are drawn on the video and also saved as an `.srt` subtitle file. The video is WebM
+(plays in Chrome, Google Drive, YouTube and Loom); if `ffmpeg` is installed an MP4 is made too.
+Recording follows the same safety rules: nothing is clicked or submitted, and "typing" only sets
+a field's value.
+
 ## AI setup
 
 Groq (fast, has a free tier). Get a key at console.groq.com, then in PowerShell:
@@ -127,5 +143,5 @@ never received a single submission.
 1. ~~Crawler and basic checks~~ (done)
 2. ~~AI review of page content: typos, contradictions between pages, suspicious numbers~~ (done)
 3. ~~Edge-case testing of calculators and forms, without ever submitting them~~ (done)
-4. Automatic screen recording of each bug, with captions
+4. ~~Automatic screen recording of each bug, with captions~~ (done)
 5. MCP server (`audit_site(url)`) and a simple web UI

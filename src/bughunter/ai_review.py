@@ -22,7 +22,7 @@ from typing import Callable
 from .content import split_site_wide, text_pages
 from .crawler import CrawlResult, normalize_url, site_key
 from .llm import LLMClient, LLMError, QuotaExhausted
-from .models import CheckOutcome, Finding, Severity
+from .models import CheckOutcome, Demo, Finding, Severity
 from .sampling import pick_pages_about, round_robin
 
 MAX_PAGE_CHARS = 12_000
@@ -381,12 +381,15 @@ def _issue_findings(issues: list[Issue], root_url: str) -> list[Finding]:
             continue
         evidence = []
         urls: set[str] = set()
+        demos: list[Demo] = []
         for issue, sources in merged.values():
             where = sources[0] if len(sources) == 1 else f"{sources[0]} and {len(sources) - 1} other page(s)"
             evidence.append(f'{where}: "{issue.quote}" -> {issue.problem} Fix: {issue.fix}')
             urls.update(root_url if s == SITE_WIDE else s for s in sources)
+            page = root_url if sources[0] == SITE_WIDE else sources[0]
+            demos.append(Demo(page, _lookalike_caption(issue) or issue.problem, highlight=issue.quote.strip()))
         findings.append(Finding(check, severity, f"{title} ({len(merged)})", detail + AI_NOTE,
-                                urls=sorted(urls), evidence=evidence))
+                                urls=sorted(urls), evidence=evidence, demos=demos[:2]))
     return findings
 
 
@@ -397,6 +400,42 @@ def _clean_summary(summary: str) -> str:
     """Remove internal claim numbers ("in claim 17", "[3]") the model sometimes leaves in."""
     cleaned = re.sub(r"\(\s*\)", "", CLAIM_REF.sub("", summary.strip()))
     return re.sub(r"\s+([,.;])", r"\1", " ".join(cleaned.split())).rstrip(".")
+
+
+def _first_line(quote: str) -> str:
+    return next((line.strip() for line in quote.splitlines() if line.strip()), quote.strip())
+
+
+def _short(quote: str, limit: int = 90) -> str:
+    text = " ".join(quote.split())
+    return text if len(text) <= limit else text[:limit - 1].rstrip() + "…"
+
+
+LOOKALIKES = [("l", "I"), ("I", "l"), ("0", "O"), ("O", "0"), ("1", "l"), ("l", "1")]
+LOOKALIKE_NAMES = {"l": "a lowercase L", "I": "a capital I", "0": "a zero", "O": "a capital O", "1": "the digit 1"}
+
+
+def _lookalike_caption(issue: Issue) -> str | None:
+    """A typo made of look-alike letters ("Induslnd") is invisible on screen, so say what it is."""
+    if issue.kind != "typo":
+        return None
+    for word in re.findall(r"\w+", issue.quote):
+        for wrong, right in LOOKALIKES:
+            if wrong in word and word.replace(wrong, right) in issue.fix and word.replace(wrong, right) != word:
+                fixed = word.replace(wrong, right)
+                return (f'"{word}" is spelled with {LOOKALIKE_NAMES[wrong]} instead of {LOOKALIKE_NAMES[right]}: it '
+                        f'looks like "{fixed}" on screen, but search engines and screen readers see a different word.')
+    return None
+
+
+def _distinct_pages(ids: list[int], facts: list[Fact]) -> list[int]:
+    """One claim per page, so the video shows both sides of a contradiction."""
+    seen, out = set(), []
+    for i in ids:
+        if facts[i].url not in seen:
+            seen.add(facts[i].url)
+            out.append(i)
+    return out or ids
 
 
 def _contradiction_findings(items: list[dict], facts: list[Fact]) -> list[Finding]:
@@ -410,6 +449,9 @@ def _contradiction_findings(items: list[dict], facts: list[Fact]) -> list[Findin
             (item.get("impact", "").strip() or "Visitors see different values for the same thing.") + AI_NOTE,
             urls=sorted({facts[i].url for i in ids}),
             evidence=[f'{facts[i].source}: "{facts[i].quote}"' for i in ids],
+            demos=[Demo(facts[i].url, f'{"This page" if n == 0 else "…but this page"} says '
+                                      f'"{_short(facts[i].quote)}"', highlight=facts[i].quote.strip())
+                   for n, i in enumerate(_distinct_pages(ids, facts)[:2])],
         ))
     return findings
 

@@ -117,3 +117,12 @@ def test_parse_rate_limit_durations():
     assert _parse_duration("1m2.5s") == 62.5
     assert _parse_duration("120ms") == 0.12
     assert _parse_duration(None) is None
+
+
+def test_account_ids_never_reach_reports():
+    from bughunter.llm import _error_text
+
+    resp = httpx.Response(429, json={"error": {"message": "Rate limit reached for model `m` in organization "
+                                                          "`org_01abcDEF` service tier on tokens per day"}})
+    text = _error_text(resp)
+    assert "org_" not in text and "organization" not in text

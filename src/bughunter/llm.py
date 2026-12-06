@@ -241,7 +241,9 @@ def _error_text(resp: httpx.Response) -> str:
         message = error.get("message") if isinstance(error, dict) else str(error)
     except ValueError:
         message = resp.text
-    return " ".join((message or "").split())[:300]
+    message = re.sub(r"\s*in organization `?[\w-]+`?", "", message or "")
+    message = re.sub(r"\borg_[A-Za-z0-9]+", "[organization]", message)  # account IDs never go into a report
+    return " ".join(message.split())[:300]
 
 
 def _schema_unsupported(resp: httpx.Response) -> bool:

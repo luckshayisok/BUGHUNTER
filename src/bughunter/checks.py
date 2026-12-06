@@ -6,7 +6,7 @@ from collections import defaultdict
 
 from .content import check_placeholder_text, check_visible_code
 from .crawler import CrawlResult, Page, normalize_url, site_key
-from .models import CheckOutcome, Finding, Severity
+from .models import CheckOutcome, Demo, Finding, Severity
 
 SLOW_PAGE_MS = 3000
 # Sites often answer automated checks with these even when the link works for people.
@@ -41,6 +41,15 @@ def _where_linked(page: Page, result: CrawlResult) -> str:
     return f"linked from {first}{more}"
 
 
+def _broken_link_demos(page, result: CrawlResult) -> list[Demo]:
+    """Outline the link on the page that has it, then open where it goes."""
+    source = result.root_url if result.root_url in page.linked_from else sorted(page.linked_from)[0]
+    return [
+        Demo(source, "This link is on the page, so visitors click it…", link=page.url),
+        Demo(page.url, f"…and it leads to a {page.status} error page."),
+    ]
+
+
 def check_broken_pages(result: CrawlResult) -> CheckOutcome:
     fetched = _fetched(result)
     broken = [p for p in fetched if p.broken]
@@ -61,6 +70,7 @@ def check_broken_pages(result: CrawlResult) -> CheckOutcome:
             "to the page that replaced it.",
             urls=[p.url for p in linked],
             evidence=[f"{p.url} -> {p.status}, {_where_linked(p, result)}" for p in linked],
+            demos=_broken_link_demos(linked[0], result),
         ))
     if sitemap_only:
         findings.append(Finding(
@@ -81,6 +91,7 @@ def check_broken_pages(result: CrawlResult) -> CheckOutcome:
             "for these URLs.",
             urls=[p.url for p in server_errors],
             evidence=[f"{p.url} -> {p.status}, {_where_linked(p, result)}" for p in server_errors],
+            demos=[Demo(server_errors[0].url, f"This page crashes with a {server_errors[0].status} server error.")],
         ))
     if unreachable:
         findings.append(Finding(

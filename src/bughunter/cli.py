@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import os
 import sys
 from pathlib import Path
@@ -11,6 +12,7 @@ from pathlib import Path
 from .audit import run_audit
 from .crawler import CrawlError
 from .llm import PRESETS, LLMConfig, LLMError
+from .models import Finding
 from .report import to_json, to_markdown
 
 
@@ -35,7 +37,52 @@ def _build_parser() -> argparse.ArgumentParser:
     audit.add_argument("--ai-model", help="model name (default depends on the provider)")
     audit.add_argument("--ai-base-url", help="custom OpenAI-compatible endpoint, e.g. http://my-spark:8000/v1")
     audit.add_argument("--ai-pages", type=int, default=20, help="most pages the AI reads (default 20)")
+    _video_args(audit, flag=True)
+
+    video = commands.add_parser("video", help="Record a bug video from a saved JSON report")
+    video.add_argument("report", help="a JSON report written by 'bughunter audit'")
+    _video_args(video, flag=False)
     return parser
+
+
+def _video_args(parser: argparse.ArgumentParser, flag: bool) -> None:
+    if flag:
+        parser.add_argument("--video", action="store_true",
+                            help="also record a short video showing each bug, with captions")
+    parser.add_argument("--video-scenes", type=int, default=8, help="most bug scenes in the video (default 8)")
+    parser.add_argument("--signature", help="a line for the last card, e.g. 'Found by Asha · asha@example.com'")
+
+
+def _record(findings: list[Finding], site: str, out_path: Path, total: int, args, progress) -> int:
+    from .recorder import record_bug_video
+
+    try:
+        video = asyncio.run(record_bug_video(findings, site, out_path, total_issues=total,
+                                             max_scenes=args.video_scenes, signature=args.signature,
+                                             progress=progress))
+    except ValueError as exc:
+        print(f"No video: {exc}", file=sys.stderr)
+        return 1
+    except Exception as exc:  # e.g. Chromium not installed
+        first = str(exc).strip().splitlines()[0] if str(exc).strip() else type(exc).__name__
+        print(f"Video recording failed: {first}", file=sys.stderr)
+        return 1
+    print(f"Video:  {video.mp4_path or video.path}  ({len(video.shown)} scenes)")
+    print(f"Subs:   {video.srt_path}")
+    for line in video.skipped:
+        print(f"  Not shown: {line}")
+    return 0
+
+
+def _video_main(args, progress) -> int:
+    path = Path(args.report)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        findings = [Finding.from_dict(f) for f in data["findings"]]
+    except (OSError, ValueError, KeyError) as exc:
+        print(f"Can't read {path}: {exc}", file=sys.stderr)
+        return 2
+    return _record(findings, data["site"], path.with_suffix(".webm"), len(findings), args, progress)
 
 
 def _ai_config(args) -> tuple[LLMConfig | None, str | None]:
@@ -63,6 +110,9 @@ def main(argv: list[str] | None = None) -> int:
 
     def progress(message: str) -> None:
         print(f"  {message}", file=sys.stderr, flush=True)
+
+    if args.command == "video":
+        return _video_main(args, progress)
 
     ai_config, ai_skip_note = _ai_config(args)
     if ai_skip_note:
@@ -111,4 +161,6 @@ def main(argv: list[str] | None = None) -> int:
     if report.ai_model:
         print(f"  AI: {report.ai_model}, {len(report.ai_pages)} pages, {report.ai_tokens:,} tokens")
     print(f"\nReport: {md_path}\nJSON:   {json_path}")
+    if args.video:
+        return _record(findings, report.site, out_dir / f"{stem}.webm", len(findings), args, progress)
     return 0

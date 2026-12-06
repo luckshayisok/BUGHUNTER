@@ -13,7 +13,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 
 from .crawler import CrawlResult, Page
-from .models import CheckOutcome, Finding, Severity
+from .models import CheckOutcome, Demo, Finding, Severity
 
 # Each pattern must match text a visitor sees, so false alarms stay rare.
 NUMBERISH = r"[₹$€£%\d]"
@@ -127,11 +127,13 @@ def find_visible_code(text: str) -> re.Match | None:
 
 
 def check_visible_code(result: CrawlResult) -> CheckOutcome:
-    evidence, urls = [], []
+    evidence, urls, demos = [], [], []
     for page in text_pages(result):
         match = find_visible_code(page.text)
         if match:
             urls.append(page.url)
+            demos.append(Demo(page.url, "Program code is printed on the page as text, for every visitor to see.",
+                              highlight=match.group().strip()))
             evidence.append(f'{page.url}: "…{_context(page.text, match.start(), match.end(), 80)}…"')
     if not urls:
         return CheckOutcome("visible-code", [], "No page shows raw source code to visitors.")
@@ -141,13 +143,14 @@ def check_visible_code(result: CrawlResult) -> CheckOutcome:
         "Program code meant to run in the browser is printed on the page as text. It looks broken to "
         "visitors and exposes how the site's internals work. This often happens when a CMS strips the "
         "<script> tags from an embedded widget (for example in post excerpts) but keeps the code inside.",
-        urls=urls, evidence=evidence,
+        urls=urls, evidence=evidence, demos=demos[:2],
     )])
 
 
 def check_placeholder_text(result: CrawlResult) -> CheckOutcome:
     hits: dict[str, list[str]] = defaultdict(list)  # kind -> evidence
     pages_hit: set[str] = set()
+    demos: list[Demo] = []
     for page in text_pages(result):
         if find_visible_code(page.text):
             continue  # "null" inside leaked code is reported by check_visible_code instead
@@ -156,6 +159,8 @@ def check_placeholder_text(result: CrawlResult) -> CheckOutcome:
             if match:
                 hits[kind].append(f'{page.url}: "…{_context(page.text, match.start(), match.end())}…"')
                 pages_hit.add(page.url)
+                shown = match.group().strip(" :=")
+                demos.append(Demo(page.url, f'The page shows "{shown}" where a real value should be.', highlight=shown))
 
     if not hits:
         return CheckOutcome("placeholder-text", [], "No page shows leaked placeholders like NaN, undefined or {{template}} tags.")
@@ -166,5 +171,5 @@ def check_placeholder_text(result: CrawlResult) -> CheckOutcome:
         f"Broken placeholder text visible on pages ({kinds})",
         "Visitors see raw programming values where real content should be, which usually means the data "
         "behind that part of the page failed to load or was calculated wrongly.",
-        urls=sorted(pages_hit), evidence=evidence,
+        urls=sorted(pages_hit), evidence=evidence, demos=demos[:2],
     )])
