@@ -16,7 +16,7 @@ import asyncio
 import re
 from collections import defaultdict
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime
 from typing import Callable
 
 from .content import split_site_wide, text_pages
@@ -91,13 +91,13 @@ REVIEW_PROMPT = """You are a meticulous QA reviewer. You check the visible text 
 The text has one line per block of the page. Layout is lost, so labels, numbers and buttons may sit on separate lines; that alone is never a bug.
 
 Report only real, specific problems, using these kinds:
-- typo: a misspelled word, including names of brands, banks and places (e.g. "Induslnd" for "IndusInd").
-- grammar: missing or wrong words that leave a sentence broken.
+- typo: a misspelled word, including names of brands, banks and places (e.g. "Induslnd" for "IndusInd"). Capitalisation alone is never a typo.
+- grammar: missing or wrong words that leave a sentence broken (e.g. "While CIBIL is , the bank also checks").
 - contradiction: two statements on this page that cannot both be true (e.g. "rates from 8.00%" and "the lowest rate of 7.20%" for the same loan).
-- wrong_number: numbers that are impossible or don't add up (a share over 100%, totals that don't match their parts).
+- wrong_number: a number that is impossible on its face (a share over 100%, a range whose start is above its end), or a total shown on the page that doesn't match the parts shown next to it. Never judge a number by your own calculation (EMIs, interest totals, conversions between units): your arithmetic is not reliable enough to accuse a site of an error.
 - broken_text: placeholder or template text, unfinished or duplicated sentences.
-- outdated: dates, years or "latest" claims that are clearly stale given today's date.
-- misleading: a claim most visitors would misread in a way that hurts them.
+- outdated: a date, year or offer deadline that is long past (more than 6 months before today) but presented as current or upcoming, e.g. "Offer valid till March 2025". A date within the last 6 months is not outdated.
+- misleading: a headline claim that the same page clearly contradicts in a way that costs visitors money (e.g. "zero processing fee" next to a table of processing fees). Not wording that merely could be misread.
 
 Do not report style preferences, heading capitalisation, marketing tone, missing information, SEO advice, or anything you are not sure about. When in doubt, leave it out: an empty list is a good answer for a clean page.
 
@@ -105,6 +105,8 @@ These are normal page structure, never bugs:
 - initials shown before a person's name (an avatar placeholder: "AP" on one line, "Anish Patil" on the next)
 - repeated items in tickers, carousels and marquees (they loop, so their items appear twice in the text)
 - a sentence or heading that continues on the next line
+- calculator slider and scale labels ("5 10 15 20 25", "50L 75L 1Cr 3Cr"), dropdown options and form field labels
+- empty or loading states of interactive widgets ("No cities found.", "Loading…")
 - official names, abbreviations and industry jargon that look odd but are correct (e.g. "TU CIBIL" for TransUnion CIBIL, "p.a.", "NBFC", "LTV")
 "quote" must be copied exactly from the page text: a short span of 3 to 15 words that contains the problem. "confidence" is "high" only when you are certain it is a bug.
 
@@ -123,7 +125,8 @@ Each line is one claim: [id] (where it appears) entity | what it measures | valu
 
 Report a contradiction only when two or more claims are about the same thing (same entity, same product, same conditions) yet state different values. These are NOT contradictions:
 - different products (a home loan vs a loan against property, a plot loan vs a home loan)
-- different customer types, tenures, loan sizes or time periods
+- different customer types, credit-score bands, tenures, loan sizes or time periods
+- a general claim about the company's offer whose quote doesn't name the entity ("Attractive interest rates starting from 7.20%") vs one lender's own rate ("HDFC Bank 8.15% onwards"): the general claim may be about another lender
 - a range and a value inside it (7.25%–8.5% and "from 7.25%")
 - different metrics that only look alike (processing fee vs interest rate)
 - a figure for one period and a running total ("₹9,000 Cr disbursed in FY26" vs "₹18,000 Cr+ disbursed"); when a quote doesn't say its period or scope, don't assume it matches another claim
@@ -254,17 +257,46 @@ def conflicting_groups(facts: list[Fact]) -> list[list[int]]:
 # ------------------------------------------------------------------- review
 
 
+HIGH_CONFIDENCE_ONLY = {"wrong_number", "misleading"}  # the kinds models most often get wrong
+RECENT_DAYS = 183
+MONTHS = {m.lower(): i for i, m in enumerate(
+    ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
+     "November", "December"], 1)}
+DATE_RE = re.compile(r"(?:(\d{1,2})(?:st|nd|rd|th)?\s+)?([A-Za-z]{3,9})\.?,?\s+(\d{4})")
+
+
+def _has_recent_date(text: str, today: date) -> bool:
+    """True when the text names a date ("10 Nov 2026", "November 2026") from the last 6 months, or later."""
+    for day, month, year in DATE_RE.findall(text):
+        number = next((n for name, n in MONTHS.items() if name.startswith(month.lower()) and len(month) >= 3), None)
+        if number is None:
+            continue
+        try:
+            when = date(int(year), number, min(int(day or 1), 28))
+        except ValueError:
+            continue
+        if (today - when).days <= RECENT_DAYS:
+            return True
+    return False
+
+
 async def review_source(client: LLMClient, source: Source, site: str, today: str) -> tuple[list[Issue], list[Fact], int]:
     text = source.text[:MAX_PAGE_CHARS]
     where = "Text repeated on most pages of the site (menus, banners, footers)" if source.label == SITE_WIDE else f"Page: {source.url}"
     user = f"{where}\nTitle: {source.title}\n\nPAGE TEXT:\n{text}"
     reply = await client.json(REVIEW_PROMPT.format(site=site, today=today), user, REVIEW_SCHEMA, "page_review")
 
+    today_date = datetime.strptime(today, "%d %B %Y").date()
     dropped = 0
     issues: list[Issue] = []
     for item in reply.get("issues", []):
-        if item.get("confidence") == "low" or item.get("kind") not in ISSUE_KINDS:
+        kind, confidence = item.get("kind"), item.get("confidence")
+        if confidence == "low" or kind not in ISSUE_KINDS:
             continue
+        if kind in HIGH_CONFIDENCE_ONLY and confidence != "high":
+            continue
+        if kind == "outdated" and _has_recent_date(item.get("quote", ""), today_date):
+            continue  # a date from the last few months is not stale, whatever the model thinks
         if not quote_in_text(item.get("quote", ""), source.text):
             dropped += 1
             continue

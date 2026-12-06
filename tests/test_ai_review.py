@@ -148,3 +148,16 @@ def test_contradiction_titles_never_show_internal_claim_numbers():
         "Disbursed ₹9,000 Cr versus ₹18,000 Cr+"
     assert _clean_summary("SBI is 7.25% [3] but 7.50% [8]") == "SBI is 7.25% but 7.50%"
     assert _clean_summary("Approval in 48 hours vs 7 days") == "Approval in 48 hours vs 7 days"
+
+
+def test_recent_dates_are_never_outdated():
+    from datetime import date
+
+    from bughunter.ai_review import _has_recent_date
+
+    today = date(2026, 12, 6)
+    assert _has_recent_date("Last verified: 10 November 2026.", today)
+    assert _has_recent_date("Updated on 10 Nov 2026", today)
+    assert _has_recent_date("Rates for July 2026", today)
+    assert not _has_recent_date("Offer valid till March 2025", today)
+    assert not _has_recent_date("Founded in 2019", today)
