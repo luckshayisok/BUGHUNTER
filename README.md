@@ -59,6 +59,13 @@ Report: reports/example.com-20261205-2101.md
 - Brokerage calculators (quantity, buy and sell price) are checked against the statutory charges
   every Indian equity trade pays: STT must be listed (or fit inside the total), stamp duty is due
   on the buy side only, and SEBI's fee is ₹10 per crore of turnover
+- Number fields are found by type, label, keyboard (`inputmode`) or a numeric placeholder
+  ("e.g. 160"), so plain text boxes count too, and empty fields get the placeholder's number first
+  so the calculator has something to show
+- Calculators that send what visitors type, or their results, to advertising networks: if a typed
+  value (an age, a weight, a loan amount) or a result shown in words ("Overweight") shows up as a
+  parameter in a request to Google Ads, Meta Pixel, TikTok, Microsoft, LinkedIn, Pinterest, Snapchat
+  or X's ad tags, it's reported with the parameter and network. Sending only the event name passes.
 - On sites with dozens of calculators, extra calculator pages are spread across loan types
   (home, car, fixed amounts) rather than taken from one section
 - Read-only form checks: phone fields that open a letter keyboard on phones, email fields
@@ -161,6 +168,9 @@ OpenAI-compatible server with `--ai-base-url http://host:8000/v1 --ai-model name
   request other than GET is blocked at the network level, and form submission, `form.submit()`,
   `requestSubmit()` and `window.open` are disabled before the page's scripts run, so it can't
   create accounts, send forms or place orders.
+- **Test values stay private.** During calculator tests every request to an ad or analytics
+  beacon is blocked too, GET included, because tags resend a blocked POST as an image request.
+  The values typed while testing never reach a site's trackers.
 - **Never clicks or presses keys.** Calculator tests only change the values of number fields.
   Personal fields (name, phone, email, PAN, OTP, address, PIN code, card, search) are never
   touched. A calculator that asks the server for its results isn't judged, because the blocking

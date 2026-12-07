@@ -119,7 +119,38 @@ BROKER_WRONG = """
   for (const [id, v] of Object.entries(parts)) $(id).textContent = rupees(v);
   $('total').textContent = rupees(Object.values(parts).reduce((a, c) => a + c, 0));"""
 
+# A BMI calculator with empty fields, plain text boxes and numbers only in the placeholders. It reports
+# each result to Google Ads, the way a Tag Manager event does: a POST, resent as an image GET when the
+# POST fails. {ads} is what it sends. The fake hosts are blocked by the harness, so nothing leaves.
+BMI = """<!doctype html><html><head><meta charset="utf-8"><title>BMI Calculator</title></head><body>
+<h1>BMI Calculator</h1>
+<label>Height</label><input id="ft" type="text" placeholder="ft" aria-label="Feet">
+<input id="in" type="text" placeholder="in" aria-label="Inches">
+<label for="wt">Weight (lb)</label><input id="wt" type="text" placeholder="e.g. 160">
+<label for="age">Age (optional)</label><input id="age" type="text" placeholder="20 – 120">
+<div><span>Your BMI</span> <span id="bmi">—</span></div>
+<div><span>Category</span> <span id="cat">—</span></div>
+<script>
+const $ = (id) => document.getElementById(id);
+function calc() {
+  const ft = parseFloat($('ft').value), inch = parseFloat($('in').value) || 0, wt = parseFloat($('wt').value);
+  const age = $('age').value;
+  if (!ft || !wt) { $('bmi').textContent = '—'; return; }
+  const h = ft * 12 + inch, bmi = (703 * wt / (h * h)).toFixed(1);
+  $('bmi').textContent = bmi;
+  const cat = bmi < 18.5 ? 'Underweight' : bmi < 25 ? 'Normal' : bmi < 30 ? 'Overweight' : 'Obese';
+  $('cat').textContent = cat;
+  const q = {ads};
+  const url = 'https://www.google.com/rmkt/collect/123456/?random=' + Math.random() + '&data=' + encodeURIComponent(q);
+  fetch(url, {method: 'POST', keepalive: true}).catch(() => { new Image().src = url + '&fmt=3'; });
+  new Image().src = 'https://www.google-analytics.com/g/collect?en=tool_completed&epn.weight=' + wt;
+}
+for (const id of ['ft', 'in', 'wt', 'age']) $(id).addEventListener('input', calc);
+</script></body></html>"""
+
 PAGES = {
+    "bmi-leak.html": BMI.replace("{ads}", "'event=tool_completed;tool=bmi;bmi_bucket=' + cat.toLowerCase() + ';age=' + age"),
+    "bmi-clean.html": BMI.replace("{ads}", "'event=tool_completed;tool=bmi'"),
     "brokerage-good.html": BROKERAGE.format(rows=BROKER_ROWS, body=BROKER_GOOD),
     "brokerage-wrong.html": BROKERAGE.format(rows=BROKER_ROWS.replace(ROW.format(label="STT", id="stt"), ""),
                                              body=BROKER_WRONG),
@@ -193,6 +224,51 @@ def test_nothing_is_ever_submitted(site):
     assert [r for r in requests if r[0] != "GET"] == []
     assert not any(path.split("?")[0] == "/lead" for _, path in requests)  # the form target, never reached
     assert reports["lead.html"].submits_blocked >= 1  # the page tried; the harness stopped it
+
+
+def test_text_boxes_with_numeric_placeholders_are_filled_and_tested(site):
+    report = site[0]["bmi-clean.html"]
+    assert set(report.fields_tested) >= {"Feet", "Inches", "Weight (lb)", "Age (optional)"}
+    assert report.problems == []
+
+
+def test_values_sent_to_an_ad_network_are_found_and_never_leave(site):
+    leak, clean = site[0]["bmi-leak.html"], site[0]["bmi-clean.html"]
+    problems = [p for p in leak.problems if p.kind == "ad-leak"]
+    details = sorted(p.detail for p in problems)
+    assert len(details) == 2, details
+    assert details[1] == "typing 20 in 'Age (optional)' sent \"age=20\" to Google Ads"
+    assert details[0].startswith('the result "') and '" was sent as "bmi_bucket=' in details[0]
+    assert not any(p.kind == "ad-leak" for p in clean.problems)  # the event name alone is fine
+    assert clean.leaks_checked and leak.leaks_checked
+    # Both the POST and its image-GET resend were caught by the harness, not sent.
+    sent = leak.tracker_requests
+    assert any("fmt=3" in r for r in sent) and any("fmt=3" not in r and "rmkt" in r for r in sent)
+    assert any("google-analytics.com" in r for r in sent)  # analytics: blocked, but not an ad leak
+
+    outcome = {o.name: o for o in widget_findings([leak, clean])}["calculator-ad-leak"]
+    finding = outcome.findings[0]
+    assert finding.severity.name == "HIGH" and finding.urls == [leak.url]
+    assert any("typing 20 in 'Age (optional)' sent \"age=20\" to Google Ads" in e for e in finding.evidence)
+    passed = {o.name: o for o in widget_findings([clean])}["calculator-ad-leak"]
+    assert passed.findings == [] and "No calculator sent" in passed.passed_note
+
+
+def test_ad_leak_rules():
+    from bughunter.widgets import ad_network, find_ad_leaks
+    assert ad_network("https://www.google.com/rmkt/collect/1/") == "Google Ads"
+    assert ad_network("https://www.facebook.com/tr?id=1") == "Meta Pixel"
+    assert ad_network("https://www.google-analytics.com/g/collect") is None
+    ads = "https://www.google.com/ccm/collect?rcb=60&"
+    # Typed after the page loaded and sent as a custom parameter: a leak.
+    assert len(find_ad_leaks([ads + "en=x", ads + "epn.loan_amount=500000"], [(1, "500000", "Loan")])) == 1
+    # The tag's own counters, values sent before anything was typed, and tiny values don't count.
+    assert find_ad_leaks([ads + "en=x"], [(0, "60", "Rate")]) == []
+    assert find_ad_leaks([ads + "ep.age=35", ads + "ep.age=35"], [(1, "35", "Age")]) == []
+    assert find_ad_leaks([ads + "ep.n=5"], [(0, "5", "N")]) == []
+    # A result shown in words ("Mild") sent as a parameter is a leak too; numbers and short words aren't matched.
+    leaks = find_ad_leaks([ads + "en=x", ads + "ep.tier=mild&ep.score=9"], [(1, "4", "Q1")], {"Mild": "Severity", "9": "Score"})
+    assert [p.detail for p in leaks] == ['the result "Mild" was sent as "tier=mild" to Google Ads']
 
 
 def test_buggy_calculator_edge_cases_are_found(site):

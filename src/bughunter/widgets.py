@@ -14,12 +14,18 @@ For each chosen page, in a real browser:
 * Brokerage calculators (quantity, buy and sell price): the charges they list are checked against
   the statutory ones every Indian equity trade pays. STT must be there, stamp duty is due on the
   buy side only, and SEBI's fee is ₹10 per crore of turnover.
+* Number fields are found by type, label, keyboard (inputmode) or a numeric placeholder ("e.g. 160"),
+  and empty ones get an ordinary value first (the placeholder's number), so the calculator shows results.
+* Ad networks: if a value typed into the calculator shows up as a parameter in a request to an ad
+  network's tag (Google Ads, Meta Pixel...), the page is sending what visitors type to advertisers.
 * Forms: phone and email fields that open the wrong keyboard on phones, and fields
   with no label at all. These are read from the HTML; nothing is typed into them.
 
 Safety, enforced in code rather than by convention:
 * every request other than GET is blocked at the network level, so nothing the
   page does can submit, save or send anything;
+* every request to an ad or analytics beacon is blocked too, GET included, so the values typed
+  while testing never reach a tracker (tags resend a blocked POST as an image GET);
 * form submission, form.submit(), requestSubmit() and window.open are disabled
   before the page's own scripts run;
 * nothing is clicked and no key is pressed: only field values are changed;
@@ -34,6 +40,7 @@ from contextlib import suppress
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from typing import Callable
+from urllib.parse import unquote_plus
 
 from .crawler import CrawlResult, site_key
 from .models import CheckOutcome, Demo, Finding, Severity
@@ -57,7 +64,9 @@ HARNESS_JS = r"""
 
   const SENSITIVE = /phone|mobile|whats ?app|e-?mail|\bname\b|full ?name|first ?name|last ?name|your ?name|\bpan\b|pan ?(card|number|no)|aadha|\botp\b|pass(word)?|\bdob\b|birth|address|pin ?code|pincode|\bzip\b|postal|\bcity\b|card|cvv|account|ifsc|\bupi\b|search|coupon|promo|captcha|company|employer|message|comment|referral/i;
   const SENSITIVE_AUTOCOMPLETE = /tel|email|name|address|postal|cc-|bday|one-time-code/i;
-  const NUMERIC_HINT = /amount|rate|interest|tenure|year|month|salary|income|price|emi|loan|age|duration|term|%|₹/i;
+  const NUMERIC_HINT = /amount|rate|interest|tenure|year|month|week|days?\b|hours?\b|salary|income|price|emi|loan|age|duration|term|weight|height|feet|\bft\b|inch|\bcm\b|\bkg\b|\blbs?\b|waist|neck|\bhip|dose|\bmg\b|quantity|\bqty\b|units?\b|count|%|₹|\$/i;
+  // "e.g. 160", "18–120", "1.5": a placeholder that is a number says the field takes one.
+  const NUMERIC_PLACEHOLDER = /^(?:e\.?g\.?:?\s*)?\d[\d.,]*(?:\s*[–-]\s*\d[\d.,]*)?$/i;
   const SKIP_TYPES = ['hidden', 'submit', 'button', 'reset', 'image', 'file', 'checkbox', 'radio', 'color',
                       'date', 'datetime-local', 'month', 'week', 'time'];
 
@@ -109,7 +118,8 @@ HARNESS_JS = r"""
       forms.push(info);
       if (el.tagName !== 'INPUT' || sensitive || el.readOnly || el.disabled) continue;
       if (!['text', 'number', 'range'].includes(type)) continue;
-      if (!(type !== 'text' || /\d/.test(el.value) || NUMERIC_HINT.test(hay))) continue;
+      if (!(type !== 'text' || /\d/.test(el.value) || NUMERIC_HINT.test(hay) || ['numeric', 'decimal'].includes(el.inputMode)
+            || NUMERIC_PLACEHOLDER.test(clean(el.placeholder)))) continue;
       el.dataset.bhField = String(n);
       fields.push({ ...info, index: n++, value: el.value, min: el.min || '', max: el.max || '' });
     }
@@ -224,6 +234,33 @@ SEBI_FEE = 10 / 1e7  # ₹10 per crore of turnover
 STT_DELIVERY = 0.001  # 0.1% on both the buy and the sell side
 STT_INTRADAY = 0.00025  # 0.025% on the sell side: the least STT any equity trade pays
 
+# Requests that report what a visitor does to an ad network or an analytics service. During the tests
+# they are all blocked, GET included (tags resend a blocked POST as an image GET), so the values the
+# tool types never reach them; they are kept to see what the page tried to send.
+TRACKER_BEACON = re.compile(
+    r"^https?://(?:[\w-]+\.)*(?:google\.[a-z.]+/(?:rmkt|ccm|pagead|g)/|googleadservices\.com/|doubleclick\.net/"
+    r"|google-analytics\.com/(?:[gjr]/)?collect|analytics\.google\.com/g/collect|facebook\.com/tr"
+    r"|analytics\.tiktok\.com/|bat\.bing\.com/|px\.ads\.linkedin\.com/|ct\.pinterest\.com/|tr\.snapchat\.com/"
+    r"|t\.co/i/adsct|analytics\.twitter\.com/|clarity\.ms/collect)", re.I)
+AD_NETWORKS = [  # the subset that feeds advertising: remarketing lists, conversions, audiences
+    (re.compile(r"google\.[a-z.]+/(?:rmkt|ccm|pagead)/|googleadservices\.com/|doubleclick\.net/(?:pagead|ccm|activity)"
+                r"|ad\.doubleclick\.net/", re.I), "Google Ads"),
+    (re.compile(r"facebook\.com/tr", re.I), "Meta Pixel"),
+    (re.compile(r"analytics\.tiktok\.com/", re.I), "TikTok Pixel"),
+    (re.compile(r"bat\.bing\.com/", re.I), "Microsoft Advertising"),
+    (re.compile(r"px\.ads\.linkedin\.com/", re.I), "LinkedIn Ads"),
+    (re.compile(r"ct\.pinterest\.com/", re.I), "Pinterest Ads"),
+    (re.compile(r"tr\.snapchat\.com/", re.I), "Snapchat Ads"),
+    (re.compile(r"t\.co/i/adsct|analytics\.twitter\.com/", re.I), "X Ads"),
+]
+TRACKER_PAIR = re.compile(r"([A-Za-z_][\w.\[\]-]*)=([^&;=\s\"]*)")
+# The tag's own bookkeeping, which can hold any small number by chance.
+TRACKER_INTERNAL = {"random", "cv", "fst", "fmt", "bg", "guid", "async", "gtm", "gcd", "dma", "tag_exp", "u_w", "u_h",
+                    "rcb", "frm", "npa", "pscdl", "auid", "uaa", "uab", "uafvl", "uamb", "uam", "uap", "uapv", "uaw",
+                    "ept", "gcp", "v", "tid", "cid", "ir", "sr", "ul", "sid", "sct", "seg", "tfd", "tft", "rnd",
+                    "navt", "apvc", "gaf", "ae", "label", "value", "ts", "ec", "rl", "if", "it", "dl", "dt", "en", "ev",
+                    "id", "sw", "sh", "o", "p", "r"}
+
 
 @dataclass
 class Problem:
@@ -253,6 +290,8 @@ class WidgetPageReport:
     labels_checked: bool = False  # the page's topic and its fields' labels could both be told
     defaults_checked: bool = False  # the heading named an amount or tenure to compare with
     brokerage_checked: bool = False  # a brokerage calculator's charges were compared with the statutory ones
+    tracker_requests: list[str] = field(default_factory=list)  # blocked ad/analytics requests: URL and body, decoded
+    leaks_checked: bool = False  # values were typed while the page had an ad network's tag running
     error: str | None = None
 
 
@@ -564,6 +603,80 @@ def _bad_part(text: str) -> str:
     return text[start:end if end != -1 else len(text)]
 
 
+def _fill_value(f: dict) -> str:
+    """An ordinary value for an empty field, so the calculator has something to work with:
+    the number its placeholder suggests ("e.g. 160", "18–120"), its minimum, or 5 (a height in feet,
+    a count, hours: small numbers pass most validation)."""
+    m = re.search(r"\d+(?:\.\d+)?", f.get("placeholder", ""))
+    if m:
+        return m.group()
+    return f["min"] if parse_number(f.get("min", "")) else "5"
+
+
+def ad_network(url: str) -> str | None:
+    return next((name for pattern, name in AD_NETWORKS if pattern.search(url)), None)
+
+
+def _tracker_pairs(text: str) -> set[tuple[str, str]]:
+    pairs = set()
+    for key, value in TRACKER_PAIR.findall(text):
+        key = re.sub(r"^(?:epn?|upn?)\.", "", key)
+        if key.lower() not in TRACKER_INTERNAL and not key.startswith("_"):
+            pairs.add((key, value))
+    return pairs
+
+
+def _word_result(text: str) -> str:
+    """A result in words, normalised: "Obese Class I" -> "obese class i"; "" for numbers and long text."""
+    t = re.sub(r"[\s_\-]+", " ", text.strip().lower())
+    return t if len(t) <= 30 and len(re.findall(r"[a-z]", t)) >= 4 else ""
+
+
+def find_ad_leaks(requests: list[str], typed: list[tuple[int, str, str]],
+                  results: dict[str, str] | None = None) -> list[Problem]:
+    """Values the tool typed, or results the page showed in words, that show up in a request to an
+    ad network as a parameter's value.
+
+    `requests` holds blocked tracker requests in order; `typed` holds (requests seen so far, value,
+    field name) for each value typed; `results` maps result texts the calculator showed ("Overweight")
+    to their labels. Pairs the page sent before anything was typed don't count."""
+    if not typed:
+        return []
+    baseline = set().union(*(_tracker_pairs(r) for r in requests[:typed[0][0]])) if typed[0][0] else set()
+    problems: list[Problem] = []
+    reported: set[tuple[str, str]] = set()
+    shown = {_word_result(text): (text, label) for text, label in (results or {}).items() if _word_result(text)}
+    # Results: one line per network, naming each parameter they were sent under.
+    result_hits: dict[str, tuple[str, str, dict[str, str]]] = {}  # network -> (text, label, {key: sent})
+    for request in requests[typed[0][0]:]:
+        network = ad_network(request.split(" ", 1)[0])
+        for key, sent in _tracker_pairs(request) if network else ():
+            hit = shown.get(_word_result(sent))
+            if hit and (key, sent) not in baseline:
+                result_hits.setdefault(network, (*hit, {}))[2].setdefault(key, sent)
+    for network, (text, label, keys) in result_hits.items():
+        sent_as = ", ".join(f'"{k}={v}"' for k, v in keys.items())
+        problems.append(Problem("ad-leak", label or text, text,
+                                f'the result "{text}" was sent as {sent_as} to {network}'))
+    for n, (start, value, name) in enumerate(typed):
+        if len(value) < 2 or parse_number(value) == 0:
+            continue
+        # Requests sent soon after this value was typed (before the next two changes), so a value
+        # isn't credited to a field that merely shares it.
+        end = typed[n + 2][0] if n + 2 < len(typed) else len(requests)
+        for request in requests[start:end]:
+            network = ad_network(request.split(" ", 1)[0])
+            if not network:
+                continue
+            for key, sent in _tracker_pairs(request):
+                if sent == value and (key, sent) not in baseline and (network, key) not in reported:
+                    reported.add((network, key))
+                    problems.append(Problem("ad-leak", name, value,
+                                            f"typing {value} in '{name}' sent \"{key}={value}\" to {network}",
+                                            name, value))
+    return problems
+
+
 def _edge_values(f: dict) -> list[str]:
     values = ["0", "-5", "", "99999999999"]
     if f["type"] == "text":
@@ -611,8 +724,15 @@ async def _test_page(page, report: WidgetPageReport) -> None:
     page.on("pageerror", lambda exc: errors.append(str(exc).strip().splitlines()[0][:200] if str(exc).strip() else "error"))
 
     async def guard(route) -> None:
+        # Ad and analytics beacons never leave, GET included, so the test values never reach them.
+        if TRACKER_BEACON.search(route.request.url):
+            body = ""
+            with suppress(Exception):  # a compressed or binary body has no text to read
+                body = route.request.post_data or ""
+            report.tracker_requests.append(f"{unquote_plus(route.request.url)} {unquote_plus(body)[:2000]}")
+            await route.abort()
         # Safety net: only GET requests leave the browser, so nothing can be submitted or saved.
-        if route.request.method != "GET":
+        elif route.request.method != "GET":
             report.blocked_requests.append(f"{route.request.method} {route.request.url[:120]}")
             await route.abort()
         else:
@@ -630,8 +750,11 @@ async def _test_page(page, report: WidgetPageReport) -> None:
         return
     blocked_on_load = len(report.blocked_requests)
     start_url = page.url
+    typed: list[tuple[int, str, str]] = []  # (tracker requests so far, value, field), for the ad-leak check
+    results: dict[str, str] = {}  # every result text the calculator showed, and its label
 
     async def set_value(f: dict, value: str) -> None:
+        typed.append((len(report.tracker_requests), value, _name(f)))
         await page.evaluate("([i, v]) => window.__bh.set(i, v)", [f["index"], value])
         await page.wait_for_timeout(STEP_MS)
 
@@ -649,6 +772,11 @@ async def _test_page(page, report: WidgetPageReport) -> None:
         " return ((h && h.innerText) || document.title || '').replace(/\\s+/g, ' ').trim(); }")
 
     try:
+        # Empty fields ("e.g. 160") get an ordinary value first, or most calculators show nothing at all.
+        for f in fields:
+            if not f["value"].strip():
+                f["value"] = _fill_value(f)
+                await set_value(f, f["value"])
         roles = assign_roles(fields)
         broker_roles = assign_broker_roles(fields)
         # 0. Does the calculator fit the page it's on? Read-only: labels and opening values.
@@ -684,6 +812,13 @@ async def _test_page(page, report: WidgetPageReport) -> None:
         report.fields_tested = [_name(f) for f in fields]
         labels = {i: await page.evaluate("(i) => window.__bh.labelNear(i)", i) for i in output_ids}
 
+        def note_results(snap: dict[str, str]) -> None:
+            for i in output_ids & snap.keys():
+                results.setdefault(snap[i], labels.get(i, ""))
+
+        note_results(restored)
+        note_results(probe_snap)
+
         # 2. Check the maths at the page's own values, and at the probe values.
         for snap, vals in ((restored, restored_values), (probe_snap, probe_values)):
             outputs = {i: snap[i] for i in output_ids if i in snap}
@@ -717,10 +852,11 @@ async def _test_page(page, report: WidgetPageReport) -> None:
                 errors_before = len(errors)
                 await set_value(f, value)
                 snap, vals = await snapshot(), await values()
-                results = [t for i, t in changed(restored, snap).items() if i not in noise]
+                note_results(snap)
+                shown = [t for i, t in changed(restored, snap).items() if i not in noise]
                 in_fields = [v for v in vals.values() if v]  # "₹NaN" in a field is as visible as in a result
-                bad = next((t for t in results + in_fields if BAD_OUTPUT.search(t)), None)
-                negative = next((t for t in results if NEGATIVE_MONEY.search(t)), None)
+                bad = next((t for t in shown + in_fields if BAD_OUTPUT.search(t)), None)
+                negative = next((t for t in shown if NEGATIVE_MONEY.search(t)), None)
                 entered = repr(value) if value else "empty"
                 if bad and (name, "bad-output") not in seen:
                     seen.add((name, "bad-output"))
@@ -747,6 +883,9 @@ async def _test_page(page, report: WidgetPageReport) -> None:
             report.notes = ["it sends data to the site's server when values change, which this tool blocks, "
                             "so its results were not judged"]
             report.problems = []
+        # Independent of the results: what the page tried to send to ad networks while values were typed.
+        report.leaks_checked = bool(typed) and any(ad_network(r.split(" ", 1)[0]) for r in report.tracker_requests)
+        report.problems += find_ad_leaks(report.tracker_requests, typed, results)
 
 
 async def _check_range(page, typical, roles, output_ids, labels, set_value, values, snapshot) -> Problem | None:
@@ -904,10 +1043,15 @@ def widget_findings(reports: list[WidgetPageReport]) -> list[CheckOutcome]:
            "range-too-small": any(r.range_checked for r in reports),
            "label-mismatch": any(r.labels_checked for r in reports),
            "default-mismatch": any(r.defaults_checked for r in reports),
-           "brokerage-wrong": any(r.brokerage_checked for r in reports)}
+           "brokerage-wrong": any(r.brokerage_checked for r in reports),
+           "ad-leak": any(r.leaks_checked for r in reports)}
     for report in reports:
         tested += len(report.fields_tested)
         for p in report.problems:
+            if p.kind == "ad-leak":  # nothing on screen to show, so no video scene
+                problems[p.kind].append(f"{report.url}: {p.detail}")
+                urls[p.kind].add(report.url)
+                continue
             if p.kind == "brokerage-wrong":
                 line = f"{report.url}: for {p.value}, it {p.detail}"
             elif p.kind in ("emi-wrong", "totals-wrong"):
@@ -930,6 +1074,13 @@ def widget_findings(reports: list[WidgetPageReport]) -> list[CheckOutcome]:
         elif (tested or kind in PAGE_FIT_KINDS) and ran.get(kind, True):
             outcomes.append(CheckOutcome(check, [], passed))
 
+    add("ad-leak", "calculator-ad-leak", Severity.HIGH,
+        "Calculator sends what visitors type, or their results, to advertising networks",
+        "Values typed into the calculator (an age, a weight, a loan amount) or the result it shows (\"Overweight\") "
+        "are sent as parameters to an ad network's tag, so they can end up in remarketing lists and ad targeting. On a health or money page that "
+        "is sensitive data, and privacy policies usually promise it isn't used for ads. Send only the event name. "
+        "(The tool blocked these requests, so its test values never reached the network.)",
+        "No calculator sent the values typed into it, or its results, to an advertising network.")
     add("range-too-small", "calculator-range", Severity.HIGH,
         "Loan calculator can't hold a typical loan of its own kind",
         "Typing an ordinary loan for what the page is about gets changed to the fields' limits, so the calculator "
