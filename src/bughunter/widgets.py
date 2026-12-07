@@ -11,6 +11,9 @@ For each chosen page, in a real browser:
   loan of that kind without changing it to the field's limits; a loan page's fields must
   not be labelled like an investment calculator's (or the reverse); and a page titled
   "2 Lakh Loan for 5 Years" must open at that amount and tenure.
+* Brokerage calculators (quantity, buy and sell price): the charges they list are checked against
+  the statutory ones every Indian equity trade pays. STT must be there, stamp duty is due on the
+  buy side only, and SEBI's fee is ₹10 per crore of turnover.
 * Forms: phone and email fields that open the wrong keyboard on phones, and fields
   with no label at all. These are read from the HTML; nothing is typed into them.
 
@@ -198,6 +201,29 @@ TITLE_AMOUNT = re.compile(r"(?:₹|rs\.?\s*)?\d+(?:\.\d+)?\s*(?:lakhs?|lacs?|cro
 TITLE_TENURE = re.compile(r"(\d+(?:\.\d+)?)\s*(years?|yrs?|months?)\b", re.I)
 TITLE_VAGUE = re.compile(r"\b(?:up ?to|under|below|above|over|max(?:imum)?|min(?:imum)?|from|starting)\b", re.I)
 
+# Brokerage calculators. Fields: checked in this order, since "Buy price per share" mentions shares.
+BROKER_ROLES = [
+    ("buy", re.compile(r"\bbuy", re.I)),
+    ("sell", re.compile(r"\bsell", re.I)),
+    ("quantity", re.compile(r"quantity|\bqty\b|(?:no\.?|number) of shares|\blots?\b|\bshares\b", re.I)),
+]
+# The charges a result panel lists, by label; "Total charges" first, STT before exchange charges.
+CHARGE_LABELS = [
+    ("total", re.compile(r"total (?:charges|expenses?|tax|cost)", re.I)),
+    ("stt", re.compile(r"\bstt\b|securities transaction|\bctt\b|commodit(?:y|ies) transaction", re.I)),
+    ("sebi", re.compile(r"\bsebi\b", re.I)),
+    ("stamp", re.compile(r"stamp", re.I)),
+    ("gst", re.compile(r"\bgst\b", re.I)),
+    ("exchange", re.compile(r"exchange|transaction charge|\btxn\b|turnover charge", re.I)),
+]
+STT_LINE = re.compile(r"^(?:stt|ctt|securities transaction tax|commodit(?:y|ies) transaction tax)\b", re.I)
+# Statutory rates (Indian Stamp Act and SEBI fees, unchanged since 2020): stamp duty is paid on the
+# buy side only, at 0.015% for delivery, 0.003% for intraday and options, 0.002% for futures.
+STAMP_RATES = (0.00015, 0.00003, 0.00002)
+SEBI_FEE = 10 / 1e7  # ₹10 per crore of turnover
+STT_DELIVERY = 0.001  # 0.1% on both the buy and the sell side
+STT_INTRADAY = 0.00025  # 0.025% on the sell side: the least STT any equity trade pays
+
 
 @dataclass
 class Problem:
@@ -226,6 +252,7 @@ class WidgetPageReport:
     range_checked: bool = False  # a typical loan for the page's loan type was typed in
     labels_checked: bool = False  # the page's topic and its fields' labels could both be told
     defaults_checked: bool = False  # the heading named an amount or tenure to compare with
+    brokerage_checked: bool = False  # a brokerage calculator's charges were compared with the statutory ones
     error: str | None = None
 
 
@@ -275,6 +302,14 @@ def _rupees(value: float) -> str:
     return "₹" + sign + ",".join(([head] if head else []) + groups + [tail])
 
 
+def _money(value: float) -> str:
+    """Like _rupees, but keeps the paise: ₹37.50, ₹0.05, ₹5,00,000."""
+    cents = round(abs(value) * 100)
+    whole, paise = divmod(cents, 100)
+    text = _rupees(whole) + (f".{paise:02d}" if paise else "")
+    return text.replace("₹", "₹-", 1) if value < 0 and cents else text
+
+
 def _plain(value: float) -> str:
     """A number as a visitor would type it: 5000000, 8.5 (never 5e+06)."""
     return f"{value:.0f}" if float(value).is_integer() else f"{value:.4f}".rstrip("0").rstrip(".")
@@ -300,6 +335,80 @@ def assign_roles(fields: list[dict]) -> dict[str, dict]:
         if len(items) == 1:
             roles[role] = items[0]
     return roles
+
+
+def assign_broker_roles(fields: list[dict]) -> dict[str, dict]:
+    """The quantity, buy price and sell price fields of a brokerage calculator (only when unambiguous)."""
+    found: dict[str, list[dict]] = defaultdict(list)
+    for f in fields:
+        hay = " ".join([f.get("label", ""), f.get("name", ""), f.get("id", "")])
+        role = next((r for r, pattern in BROKER_ROLES if pattern.search(hay)), None)
+        if role:
+            found[role].append(f)
+    roles = {}
+    for role, items in found.items():
+        typed = [f for f in items if f.get("type") != "range"]
+        items = typed if len(items) > 1 and typed else items
+        if len(items) == 1:
+            roles[role] = items[0]
+    return roles
+
+
+def _near(shown: float, expected: float, share: float = 0.05) -> bool:
+    """Equal to the paisa, or within a small share; charges are often rounded to the rupee."""
+    return abs(shown - expected) <= max(0.011, share * abs(expected))
+
+
+def check_brokerage(roles: dict[str, dict], outputs: dict[str, str], labels: dict[str, str],
+                    values: dict[int, str], snap: dict[str, str]) -> tuple[bool, Problem | None]:
+    """A brokerage calculator's charges against the statutory ones (STT, stamp duty, SEBI fee).
+
+    Only what holds for every equity segment is judged, since the tool never clicks a segment tab:
+    every trade pays STT, stamp duty is charged on the buy side only, and SEBI takes ₹10 per crore.
+    """
+    if not {"quantity", "buy", "sell"} <= roles.keys():
+        return False, None
+    qty, buy, sell = (parse_number(values.get(roles[r]["index"], "")) for r in ("quantity", "buy", "sell"))
+    if not all(v and v > 0 for v in (qty, buy, sell)):
+        return False, None
+    charges: dict[str, float] = {}
+    total_label = ""
+    for i, text in outputs.items():
+        label = labels.get(i, "")
+        kind = next((k for k, pattern in CHARGE_LABELS if pattern.search(label)), None)
+        amount = parse_number(text)
+        if kind and amount is not None and kind not in charges:
+            charges[kind] = amount
+            total_label = label if kind == "total" else total_label
+    if len(charges.keys() & {"stt", "stamp", "sebi", "gst", "exchange"}) < 2:
+        return False, None  # not an itemised breakdown of charges
+
+    bought, sold = qty * buy, qty * sell
+    turnover = bought + sold
+    issues = []
+    listed_stt = "stt" in charges or any(STT_LINE.match(t) and len(t) <= 40 for t in snap.values())
+    if not listed_stt:
+        # It may still be inside the total without a line of its own; only accuse when it can't be.
+        hidden = charges["total"] - sum(v for k, v in charges.items() if k != "total") if "total" in charges else 0
+        least = STT_INTRADAY * sold
+        if hidden < 0.9 * least:
+            issues.append(f"lists no STT, which every equity trade pays ({_money(STT_DELIVERY * turnover)} here on "
+                          f"delivery at 0.1% a side, {_money(least)} on intraday at 0.025% of the sell side)")
+    stamp = charges.get("stamp")
+    if stamp:
+        buy_side = any(_near(stamp, bought * rate, 0.02) or abs(stamp - bought * rate) <= 0.5 for rate in STAMP_RATES)
+        both = next((rate for rate in STAMP_RATES if _near(stamp, turnover * rate, 0.02)), None)
+        if not buy_side and both:
+            issues.append(f"charges stamp duty of {_money(stamp)} on both the buy and the sell side; it is due on the "
+                          f"buy side only ({_money(bought * both)} at {both * 100:g}%)")
+    sebi, expected = charges.get("sebi"), turnover * SEBI_FEE
+    if sebi is not None and expected >= 0.1 and not (_near(sebi, expected) or _near(sebi, expected * 1.18)):
+        issues.append(f"shows a SEBI fee of {_money(sebi)} instead of {_money(expected)} (₹10 per crore of turnover)")
+    if not issues:
+        return True, None
+    trade = f"{qty:g} shares bought at {_money(buy)} and sold at {_money(sell)}"
+    where = total_label or "Charges"
+    return True, Problem("brokerage-wrong", where, trade, "; ".join(issues), shown=where)
 
 
 def _name(f: dict) -> str:
@@ -541,6 +650,7 @@ async def _test_page(page, report: WidgetPageReport) -> None:
 
     try:
         roles = assign_roles(fields)
+        broker_roles = assign_broker_roles(fields)
         # 0. Does the calculator fit the page it's on? Read-only: labels and opening values.
         for check, flag in ((lambda: check_labels(heading, fields), "labels_checked"),
                             (lambda: check_defaults(heading, roles), "defaults_checked")):
@@ -579,9 +689,11 @@ async def _test_page(page, report: WidgetPageReport) -> None:
             outputs = {i: snap[i] for i in output_ids if i in snap}
             emi_ran, emi_problem = check_emi(roles, outputs, labels, vals)
             totals_ran, totals_problem = check_totals(outputs, labels, roles, vals)
+            broker_ran, broker_problem = check_brokerage(broker_roles, outputs, labels, vals, snap)
             report.emi_checked |= emi_ran
             report.totals_checked |= totals_ran
-            problem = emi_problem or totals_problem
+            report.brokerage_checked |= broker_ran
+            problem = emi_problem or totals_problem or broker_problem
             if problem:
                 problem.shown = problem.field  # outline the result's label, e.g. "Monthly EMI"
                 if snap is probe_snap:
@@ -760,6 +872,7 @@ def pick_widget_pages(result: CrawlResult, count: int) -> list[str]:
 
 
 PAGE_FIT_KINDS = ("range-too-small", "label-mismatch", "default-mismatch")
+MATH_KINDS = ("emi-wrong", "totals-wrong", "brokerage-wrong")
 
 
 def _field_key(f: dict) -> str:
@@ -768,7 +881,7 @@ def _field_key(f: dict) -> str:
 
 def _demo(url: str, p: Problem) -> Demo:
     typed = "Clearing" if p.replay_value == "" else f'Typing "{p.replay_value}" in'
-    if p.kind in ("emi-wrong", "totals-wrong"):
+    if p.kind in MATH_KINDS:
         caption = f"For {p.value}, this calculator {p.detail}."
     elif p.kind == "crash":
         caption = f'{typed} "{p.field}" crashes the calculator: {p.detail}'
@@ -790,11 +903,14 @@ def widget_findings(reports: list[WidgetPageReport]) -> list[CheckOutcome]:
     ran = {"emi-wrong": any(r.emi_checked for r in reports), "totals-wrong": any(r.totals_checked for r in reports),
            "range-too-small": any(r.range_checked for r in reports),
            "label-mismatch": any(r.labels_checked for r in reports),
-           "default-mismatch": any(r.defaults_checked for r in reports)}
+           "default-mismatch": any(r.defaults_checked for r in reports),
+           "brokerage-wrong": any(r.brokerage_checked for r in reports)}
     for report in reports:
         tested += len(report.fields_tested)
         for p in report.problems:
-            if p.kind in ("emi-wrong", "totals-wrong"):
+            if p.kind == "brokerage-wrong":
+                line = f"{report.url}: for {p.value}, it {p.detail}"
+            elif p.kind in ("emi-wrong", "totals-wrong"):
                 line = f"{report.url}: {p.field} for {p.value} {p.detail}"
             elif p.kind in PAGE_FIT_KINDS:
                 line = f"{report.url}: {p.detail}"
@@ -837,6 +953,12 @@ def widget_findings(reports: list[WidgetPageReport]) -> list[CheckOutcome]:
         "The total interest or total amount shown doesn't match the calculator's own EMI multiplied by the number "
         "of months.",
         "Calculator totals agree with their own EMI.")
+    add("brokerage-wrong", "calculator-brokerage", Severity.HIGH,
+        "Brokerage calculator gets the statutory charges wrong",
+        "The charges listed for a trade leave out or miscalculate ones every Indian equity trade pays: STT, stamp "
+        "duty (buy side only) or SEBI's fee (₹10 per crore of turnover). Traders use this number to judge whether "
+        "a trade is worth making.",
+        "Brokerage calculators list STT and charge stamp duty and SEBI's fee at the statutory rates.")
     add("bad-output", "calculator-edge-cases", Severity.MEDIUM, "Calculator breaks on unusual input",
         "Typing 0, a negative number, letters, nothing or a very large number makes the calculator show NaN, "
         "Infinity, 'undefined' or scientific notation instead of a helpful message. Visitors do this by accident "

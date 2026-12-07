@@ -52,6 +52,9 @@ Report: reports/example.com-20261205-2101.md
   it to small limits; a loan page's fields mustn't carry an investment calculator's labels
   ("Monthly Investment", "Expected return rate") or the reverse; and a page headed "2 Lakh Loan
   for 5 Years" must open at that amount and tenure
+- Brokerage calculators (quantity, buy and sell price) are checked against the statutory charges
+  every Indian equity trade pays: STT must be listed (or fit inside the total), stamp duty is due
+  on the buy side only, and SEBI's fee is ₹10 per crore of turnover
 - On sites with dozens of calculators, extra calculator pages are spread across loan types
   (home, car, fixed amounts) rather than taken from one section
 - Read-only form checks: phone fields that open a letter keyboard on phones, email fields

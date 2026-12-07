@@ -11,8 +11,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from bughunter.widgets import (assign_roles, check_defaults, check_labels, emi, parse_number, pick_widget_pages,
-                               run_widget_tests, widget_findings)
+from bughunter.widgets import (assign_broker_roles, assign_roles, check_brokerage, check_defaults, check_labels, emi,
+                               parse_number, pick_widget_pages, run_widget_tests, widget_findings)
 
 CALC = """<!doctype html><html><head><meta charset="utf-8"><title>{title}</title></head><body>
 <h1>{title}</h1>
@@ -78,7 +78,51 @@ LEAD = """<!doctype html><html><head><meta charset="utf-8"><title>Apply</title><
 <script>document.querySelector('form').addEventListener('input', () => fetch('/track', {method: 'POST'}));</script>
 </body></html>"""
 
+BROKERAGE = """<!doctype html><html><head><meta charset="utf-8"><title>Brokerage Calculator</title></head><body>
+<h1>Brokerage Calculator</h1>
+<label for="q">Quantity of shares</label><input id="q" type="number" value="10">
+<label for="b">Buy price per share</label><input id="b" type="number" value="25000">
+<label for="s">Sell price per share</label><input id="s" type="number" value="25000">
+<div class="out">{rows}</div>
+<p>Delivery trades are free; you only pay the charges levied by the government and the exchange.</p>
+<script>
+const $ = (id) => document.getElementById(id);
+const rupees = (x) => '₹' + x.toFixed(2);
+function calc() {{
+  const q = +$('q').value, b = +$('b').value, s = +$('s').value;
+  if (!(q > 0 && b > 0 && s > 0)) {{ for (const el of document.querySelectorAll('.v')) el.textContent = '-'; return; }}
+  const bought = q * b, sold = q * s, turnover = bought + sold;
+  {body}
+  $('turnover').textContent = rupees(turnover);
+}}
+for (const id of ['q', 'b', 's']) $(id).addEventListener('input', calc);
+calc();
+</script></body></html>"""
+
+ROW = '<div><span>{label}</span> <span class="v" id="{id}"></span></div>'
+BROKER_ROWS = "".join(ROW.format(label=l, id=i) for l, i in [
+    ("Turnover", "turnover"), ("STT", "stt"), ("Exchange transaction charges", "exch"), ("SEBI charges", "sebi"),
+    ("GST", "gst"), ("Stamp duty", "stamp"), ("Total charges", "total")])
+
+# Correct, for a delivery trade: STT 0.1% a side, stamp duty 0.015% of the buy side, SEBI ₹10 a crore.
+BROKER_GOOD = """
+  const stt = 0.001 * turnover, exch = 0.0000297 * turnover, sebi = turnover / 1e6, gst = 0.18 * (exch + sebi),
+        stamp = 0.00015 * bought;
+  const parts = {stt, exch, sebi, gst, stamp};
+  for (const [id, v] of Object.entries(parts)) $(id).textContent = rupees(v);
+  $('total').textContent = rupees(Object.values(parts).reduce((a, c) => a + c, 0));"""
+
+# Trackk's mistakes: no STT anywhere, stamp duty on both sides, SEBI's fee ten times too small.
+BROKER_WRONG = """
+  const exch = 0.0000345 * turnover, sebi = turnover / 1e7, gst = 0.18 * (exch + sebi), stamp = 0.00015 * turnover;
+  const parts = {exch, sebi, gst, stamp};
+  for (const [id, v] of Object.entries(parts)) $(id).textContent = rupees(v);
+  $('total').textContent = rupees(Object.values(parts).reduce((a, c) => a + c, 0));"""
+
 PAGES = {
+    "brokerage-good.html": BROKERAGE.format(rows=BROKER_ROWS, body=BROKER_GOOD),
+    "brokerage-wrong.html": BROKERAGE.format(rows=BROKER_ROWS.replace(ROW.format(label="STT", id="stt"), ""),
+                                             body=BROKER_WRONG),
     "buggy.html": CALC.format(title="Buggy EMI calculator", body=BUGGY),
     "wrong.html": CALC.format(title="Wrong EMI calculator", body=WRONG),
     "good.html": CALC.format(title="Good EMI calculator", body=GOOD),
@@ -235,6 +279,60 @@ def test_page_fit_findings_and_pass_notes(site):
     assert "Home and car loan calculators accepted a typical loan of their kind." in notes
     assert "match the page they are on" in notes
     assert "amount and tenure their page heading promises" not in notes  # its heading names none
+
+
+def test_brokerage_calculator_missing_stt_and_wrong_charges(site):
+    report = site[0]["brokerage-wrong.html"]
+    assert report.brokerage_checked
+    problem = next(p for p in report.problems if p.kind == "brokerage-wrong")
+    assert problem.value == "10 shares bought at ₹25,000 and sold at ₹25,000"
+    assert problem.field == "Total charges"
+    # ₹5,00,000 of turnover: STT ₹500 on delivery; stamp duty ₹37.50 on the buy side, not ₹75; SEBI ₹0.50.
+    assert "lists no STT, which every equity trade pays (₹500 here on delivery" in problem.detail
+    assert "₹62.50 on intraday" in problem.detail
+    assert "stamp duty of ₹75 on both the buy and the sell side; it is due on the buy side only (₹37.50 at 0.015%)" \
+        in problem.detail
+    assert "SEBI fee of ₹0.05 instead of ₹0.50" in problem.detail
+    findings = {f.check: f for o in widget_findings([report]) for f in o.findings}
+    finding = findings["calculator-brokerage"]
+    assert finding.severity.label == "High"
+    assert finding.title == "Brokerage calculator gets the statutory charges wrong (1)"
+    assert finding.evidence[0].endswith("for 10 shares bought at ₹25,000 and sold at ₹25,000, it lists no STT, which "
+                                        "every equity trade pays (₹500 here on delivery at 0.1% a side, ₹62.50 on "
+                                        "intraday at 0.025% of the sell side); charges stamp duty of ₹75 on both the "
+                                        "buy and the sell side; it is due on the buy side only (₹37.50 at 0.015%); "
+                                        "shows a SEBI fee of ₹0.05 instead of ₹0.50 (₹10 per crore of turnover)")
+
+
+def test_correct_brokerage_calculator_passes(site):
+    report = site[0]["brokerage-good.html"]
+    assert report.brokerage_checked and report.problems == []
+    notes = " ".join(o.passed_note or "" for o in widget_findings([report]))
+    assert "Brokerage calculators list STT" in notes
+    # Without a brokerage calculator, no claim about one.
+    notes = " ".join(o.passed_note or "" for o in widget_findings([site[0]["good.html"]]))
+    assert "Brokerage" not in notes
+
+
+def test_brokerage_rules():
+    fields = [{"label": l, "name": "", "id": "", "index": i, "value": v, "type": "number"}
+              for i, (l, v) in enumerate([("Quantity of shares", "100"), ("Buy price per share", "1000"),
+                                          ("Sell price per share", "1010")])]
+    roles = assign_broker_roles(fields)
+    assert {r: f["index"] for r, f in roles.items()} == {"quantity": 0, "buy": 1, "sell": 2}
+    vals = {0: "100", 1: "1000", 2: "1010"}
+    labels = {"a": "Stamp Duty", "b": "SEBI charges", "c": "Exchange Transaction Charges", "d": "Total Charges"}
+    # Intraday, correct: stamp 0.003% of ₹1,00,000 = ₹3; SEBI ₹0.20; STT inside the total without a line.
+    ok = {"a": "₹3.00", "b": "₹0.20", "c": "₹5.97", "d": "₹34.42"}
+    assert check_brokerage(roles, ok, labels, vals, {}) == (True, None)
+    # The same, but STT is on a line of its own the results didn't change (e.g. "STT" next to "₹0").
+    assert check_brokerage(roles, {**ok, "d": "₹9.17"}, labels, vals, {"x": "STT"}) == (True, None)
+    # Neither a line nor room in the total for it: STT is missing.
+    ran, problem = check_brokerage(roles, {**ok, "d": "₹9.17"}, labels, vals, {})
+    assert ran and "lists no STT" in problem.detail
+    # Not a brokerage calculator: no quantity field, or no itemised charges.
+    assert check_brokerage({k: v for k, v in roles.items() if k != "quantity"}, ok, labels, vals, {}) == (False, None)
+    assert check_brokerage(roles, {"d": "₹9.17"}, labels, vals, {}) == (False, None)
 
 
 def test_label_and_default_rules():
