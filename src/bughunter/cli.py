@@ -25,6 +25,8 @@ def _build_parser() -> argparse.ArgumentParser:
     audit.add_argument("--widget-pages", type=int, default=4,
                        help="pages whose calculators and forms get edge-case tests; 0 skips them (default 4)")
     audit.add_argument("--no-external", action="store_true", help="don't check links to other websites")
+    audit.add_argument("--no-render", action="store_true",
+                       help="never read pages in a browser, even if the site builds them with JavaScript")
     audit.add_argument("--concurrency", type=int, default=4, help="parallel requests (default 4)")
     audit.add_argument("--delay", type=float, default=0.25,
                        help="minimum seconds between requests, to stay polite (default 0.25)")
@@ -126,6 +128,7 @@ def main(argv: list[str] | None = None) -> int:
             check_external=not args.no_external,
             concurrency=args.concurrency,
             delay=args.delay,
+            render="never" if args.no_render else "auto",
             ai_pages=args.ai_pages,
             progress=progress,
         ))

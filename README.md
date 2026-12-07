@@ -33,6 +33,10 @@ Report: reports/example.com-20261205-2101.md
 - Slow server responses
 - Links to other websites that are dead (404, 5xx, domain gone). LinkedIn-style bot blocks
   (401/403/429/999) count as "couldn't verify", never as broken.
+- Sites that build their pages with JavaScript (the HTML is an empty `<div id="root">` shell) are
+  read in Chromium after their scripts run, so their links, titles and text are crawled as visitors
+  see them. Status codes still come from the server; the browser sends GET requests only.
+  `--no-render` turns this off.
 
 **Real browser (Chromium, a sample of pages from each section of the site)**
 - Uncaught JavaScript errors and console errors
@@ -180,6 +184,7 @@ bughunter audit https://example.com                 # defaults: 300 pages, 6 in 
 bughunter audit example.com --max-pages 1000 --browser-pages 10
 bughunter audit example.com --browser-pages 0       # crawl checks only, no browser
 bughunter audit example.com --no-external           # skip links to other websites
+bughunter audit example.com --no-render             # never read pages in a browser during the crawl
 bughunter audit example.com --widget-pages 0        # skip calculator and form tests
 ```
 

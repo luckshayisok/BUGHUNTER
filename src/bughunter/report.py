@@ -32,6 +32,7 @@ def coverage(report: AuditReport) -> dict:
     return {
         "pages_checked": sum(1 for p in crawl.pages.values() if p.fetched),
         "pages_not_checked_due_to_limit": crawl.not_crawled,
+        "pages_rendered": crawl.rendered_pages,
         "sitemap_files": len(crawl.sitemaps_read),
         "sitemap_urls": len(crawl.sitemap_urls),
         "blocked_by_robots_txt": len(crawl.robots_blocked),
@@ -89,6 +90,11 @@ def to_markdown(report: AuditReport) -> str:
     out += ["## Coverage and limits", ""]
     out.append(f"- Checked {cov['pages_checked']} internal URLs from {cov['sitemap_files']} sitemap file(s) "
                f"({cov['sitemap_urls']} URLs listed) and links found on the pages.")
+    if cov["pages_rendered"]:
+        out.append(f"- The site builds its pages with JavaScript, so {cov['pages_rendered']} pages were read in "
+                   "Chromium after their scripts ran (links, titles and text as visitors see them).")
+    if crawl_note := report.crawl.render_note:
+        out.append(f"- {crawl_note}")
     if cov["pages_not_checked_due_to_limit"]:
         out.append(f"- {cov['pages_not_checked_due_to_limit']} more URLs were found but not checked because of "
                    "the page limit (raise it with --max-pages).")

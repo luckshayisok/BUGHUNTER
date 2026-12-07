@@ -57,6 +57,7 @@ async def run_audit(
     check_external: bool = True,
     concurrency: int = 4,
     delay: float = 0.25,
+    render: str = "auto",
     ai: LLMConfig | None = None,
     ai_pages: int = 20,
     progress: Callable[[str], None] | None = None,
@@ -69,6 +70,7 @@ async def run_audit(
         concurrency=concurrency,
         delay=delay,
         progress=progress,
+        render=render,
     )
     crawl = await crawler.run()
     report = AuditReport(

@@ -2,7 +2,8 @@
 
 Reads robots.txt and every sitemap, fetches internal pages (GET only, never
 submits anything), records where each link was found, then checks links to
-other websites and probes how the site handles missing pages and plain http.
+other websites and probes how the site handles missing pages and plain http. Sites that
+build their pages with JavaScript are read through a browser (see render.py).
 """
 
 from __future__ import annotations
@@ -251,6 +252,8 @@ class CrawlResult:
     missing_page_probe: Probe | None
     http_probe: Probe | None
     duration_s: float
+    rendered_pages: int = 0  # pages read in a browser because the site builds them with JavaScript
+    render_note: str | None = None  # why they couldn't be, when the site needed it
 
     @property
     def home(self) -> Page | None:
@@ -306,6 +309,7 @@ class Crawler:
         timeout: float = 20.0,
         progress: ProgressFn | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
+        render: str = "auto",
     ) -> None:
         if "://" not in start_url:
             start_url = "https://" + start_url
@@ -333,6 +337,11 @@ class Crawler:
         self.sitemap_urls: list[str] = []
         self.external_not_checked = 0
         self._done = 0
+        # "auto": read pages in a browser when the homepage's HTML is an empty app shell; "never": don't.
+        self.render = render
+        self.renderer = None
+        self.rendered = 0
+        self.render_note: str | None = None
 
     def _log(self, message: str) -> None:
         if self.progress:
@@ -397,16 +406,21 @@ class Crawler:
             await self._load_robots(origin)
             home = Page(self.root_url, is_home=True)
             self.pages[self.root_url] = home
-            self._process(home, resp, ms, parse=True)  # queues the homepage's links first
+            try:
+                await self._start_renderer_if_needed(resp)
+                self._process(home, resp, ms, parse=True, html=await self._html_of(resp))  # its links go first
 
-            await self._load_sitemaps(origin)
+                await self._load_sitemaps(origin)
 
-            self._log(f"Crawling up to {self.max_pages} pages")
-            workers = [asyncio.create_task(self._worker()) for _ in range(self.concurrency)]
-            await self.queue.join()
-            for worker in workers:
-                worker.cancel()
-            await asyncio.gather(*workers, return_exceptions=True)
+                self._log(f"Crawling up to {self.max_pages} pages")
+                workers = [asyncio.create_task(self._worker()) for _ in range(self.concurrency)]
+                await self.queue.join()
+                for worker in workers:
+                    worker.cancel()
+                await asyncio.gather(*workers, return_exceptions=True)
+            finally:
+                if self.renderer is not None:
+                    await self.renderer.close()
 
             await self._check_external()
             missing_probe = await self._probe_missing_page(origin)
@@ -426,7 +440,44 @@ class Crawler:
             missing_page_probe=missing_probe,
             http_probe=http_probe,
             duration_s=time.monotonic() - started,
+            rendered_pages=self.rendered,
+            render_note=self.render_note,
         )
+
+    # ---- sites that build their pages with JavaScript
+
+    async def _start_renderer_if_needed(self, resp: httpx.Response) -> None:
+        if self.render == "never" or "html" not in resp.headers.get("content-type", ""):
+            return
+        from .render import Renderer, needs_rendering
+
+        info = extract_page_info(resp.text, str(resp.url))
+        internal = sum(1 for link in info.links if site_key(link) == self.site)
+        if not needs_rendering(resp.text, internal, info.text):
+            return
+        renderer = Renderer()
+        try:
+            await renderer.start()
+        except Exception as exc:  # e.g. Chromium not installed: carry on with the raw HTML
+            first = (str(exc).strip().splitlines() or [type(exc).__name__])[0][:150]
+            self.render_note = (f"The site builds its pages with JavaScript, but they couldn't be read in a browser "
+                                f"({first}), so only links in the raw HTML were followed.")
+            return
+        self.renderer = renderer
+        self._log("The site builds its pages with JavaScript; reading them in a browser")
+
+    async def _html_of(self, resp: httpx.Response) -> str:
+        """The page as a visitor's browser shows it when rendering is on, else the HTML as served."""
+        final = normalize_url(str(resp.url))
+        if (self.renderer is None or resp.status_code >= 400 or "html" not in resp.headers.get("content-type", "")
+                or final is None or site_key(final) != self.site):
+            return resp.text
+        await self.limiter.wait()
+        html = await self.renderer.html(str(resp.url))
+        if html is None:
+            return resp.text
+        self.rendered += 1
+        return html
 
     # ---- robots.txt and sitemaps
 
@@ -538,9 +589,10 @@ class Crawler:
         if resp is None:
             page.fetched, page.error, page.elapsed_ms = True, err, ms
             return
-        self._process(page, resp, ms, parse=True)
+        self._process(page, resp, ms, parse=True, html=await self._html_of(resp))
 
-    def _process(self, page: Page, resp: httpx.Response, elapsed_ms: int, parse: bool) -> None:
+    def _process(self, page: Page, resp: httpx.Response, elapsed_ms: int, parse: bool,
+                 html: str | None = None) -> None:
         page.fetched = True
         page.elapsed_ms = elapsed_ms
         page.status = resp.status_code
@@ -553,7 +605,7 @@ class Crawler:
         if final is None or site_key(final) != self.site:
             return  # redirected to another website: don't crawl it
 
-        info = extract_page_info(resp.text, str(resp.url))
+        info = extract_page_info(resp.text if html is None else html, str(resp.url))
         page.title = info.title
         page.links = info.links
         page.text = info.text
