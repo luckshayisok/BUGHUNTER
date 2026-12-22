@@ -418,6 +418,7 @@ class Crawler:
                 for worker in workers:
                     worker.cancel()
                 await asyncio.gather(*workers, return_exceptions=True)
+                await self._recheck_missing_titles()
             finally:
                 if self.renderer is not None:
                     await self.renderer.close()
@@ -618,6 +619,31 @@ class Crawler:
                 self._add_external(link, page.url)
 
     # ---- after the crawl
+
+    async def _recheck_missing_titles(self) -> None:
+        """Load each page that came back without a <title> once more before calling it missing.
+
+        Sites that stream their metadata (Next.js puts <title> late in <body>) sometimes send a page
+        without it while busy or mid-deploy, then the title is back on the next load, so a single
+        title-less response is not proof. Pages are reloaded one at a time to avoid adding load.
+        """
+        todo = [p for p in self.pages.values()
+                if p.fetched and not p.broken and p.is_html and not p.title
+                and site_key(normalize_url(p.final_url or p.url) or p.url) == self.site]
+        if not todo:
+            return
+        self._log(f"{len(todo)} pages had no title; loading them again to make sure")
+        found = 0
+        for page in todo:
+            resp, _, _ = await self._request(page.final_url or page.url)
+            if resp is None or resp.status_code >= 400 or "html" not in resp.headers.get("content-type", ""):
+                continue
+            title = extract_page_info(await self._html_of(resp), str(resp.url)).title
+            if title:
+                page.title = title
+                found += 1
+        if found:
+            self._log(f"{found} of them had a title on the second load")
 
     async def _check_external(self) -> None:
         ranked = sorted(self.external.values(), key=lambda s: (-len(s.linked_from), s.url))

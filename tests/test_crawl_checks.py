@@ -131,3 +131,47 @@ def test_page_limit_is_respected():
     result = asyncio.run(crawler.run())
     assert len(result.pages) == 2
     assert result.not_crawled > 0
+
+
+def streamed_title_page(title: str) -> str:
+    """A Next.js-style page: an empty <head>, ~60 KB of body, then the <title> streamed in at the end."""
+    filler = "".join(f'<div class="row"><a href="/">Item {i}</a><p>{"lorem ipsum " * 8}</p></div>' for i in range(500))
+    assert len(filler) > 56_000
+    return (f'<!doctype html><html><head><meta charset="utf-8"></head><body><main>{filler}</main>'
+            f'<div hidden><title>{title}</title><meta name="description" content="x"></div></body></html>')
+
+
+def test_title_streamed_late_in_body_is_found():
+    from bughunter.crawler import extract_page_info
+
+    html = streamed_title_page("1Password employees | Kello")
+    assert html.index("<title>") > 56_000
+    assert extract_page_info(html, "https://late.test/").title == "1Password employees | Kello"
+
+
+def test_title_missing_only_on_first_load_is_not_reported():
+    # kello.ai, 22 Dec 2026: pages sent once without their streamed <title> had it on the next load.
+    loads: dict[str, int] = {}
+
+    def site(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        loads[path] = loads.get(path, 0) + 1
+        if path in ("/robots.txt", "/sitemap.xml") or path.startswith("/bughunter-missing-"):
+            return httpx.Response(404)
+        if path == "/":
+            return httpx.Response(200, html=streamed_title_page("Home").replace(
+                "<main>", '<main><a href="/companies/1password">1P</a><a href="/untitled">U</a>'))
+        if path == "/companies/1password":
+            if loads[path] == 1:  # the busy first answer: the page without its streamed metadata
+                return httpx.Response(200, html=streamed_title_page("x").replace("<title>x</title>", ""))
+            return httpx.Response(200, html=streamed_title_page("1Password employees | Kello"))
+        if path == "/untitled":
+            return httpx.Response(200, html="<html><head></head><body><p>No title, ever.</p></body></html>")
+        return httpx.Response(404)
+
+    crawler = Crawler("https://late.test", delay=0, max_external=0, render="never",
+                      transport=httpx.MockTransport(site))
+    result = asyncio.run(crawler.run())
+
+    assert result.pages["https://late.test/companies/1password"].title == "1Password employees | Kello"
+    assert findings_by_check(result)["missing-titles"].urls == ["https://late.test/untitled"]
