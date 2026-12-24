@@ -175,3 +175,14 @@ def test_title_missing_only_on_first_load_is_not_reported():
 
     assert result.pages["https://late.test/companies/1password"].title == "1Password employees | Kello"
     assert findings_by_check(result)["missing-titles"].urls == ["https://late.test/untitled"]
+
+
+def test_malformed_link_is_reported_instead_of_crashing_the_audit():
+    def site(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/":
+            return page("Home", '<a href="https://ext.test: https://other.test/x">typo</a>')
+        return httpx.Response(404)
+
+    crawler = Crawler("https://typo.test", delay=0, render="never", transport=httpx.MockTransport(site))
+    found = findings_by_check(asyncio.run(crawler.run()))
+    assert "malformed address" in found["broken-external-links"].evidence[0]

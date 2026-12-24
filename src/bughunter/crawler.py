@@ -43,6 +43,10 @@ RESOURCE_LINK_RELS = {"stylesheet", "icon", "preload", "modulepreload", "manifes
 ProgressFn = Callable[[str], None]
 
 
+# InvalidURL (a malformed link such as "https:// https://x.com") is not an HTTPError in httpx.
+REQUEST_ERRORS = (httpx.HTTPError, httpx.InvalidURL)
+
+
 class CrawlError(Exception):
     """The start URL could not be opened at all."""
 
@@ -286,6 +290,8 @@ def describe_error(exc: Exception) -> str:
         return "too many redirects (redirect loop)"
     if isinstance(exc, httpx.ConnectError):
         return f"could not connect ({exc})"[:200]
+    if isinstance(exc, httpx.InvalidURL):
+        return f"malformed address ({exc})"[:200]
     return f"{type(exc).__name__}: {exc}"[:200]
 
 
@@ -356,7 +362,7 @@ class Crawler:
             try:
                 resp = await self.client.request(method, url)
                 return resp, None, int((time.monotonic() - started) * 1000)
-            except httpx.HTTPError as exc:
+            except REQUEST_ERRORS as exc:
                 return None, describe_error(exc), int((time.monotonic() - started) * 1000)
 
     async def _status_only(self, url: str) -> tuple[int | None, str | None]:
@@ -369,7 +375,7 @@ class Crawler:
             try:
                 async with self.client.stream("GET", url) as streamed:
                     return streamed.status_code, None
-            except httpx.HTTPError as exc:
+            except REQUEST_ERRORS as exc:
                 if resp is not None:
                     return resp.status_code, None
                 return None, describe_error(exc)
