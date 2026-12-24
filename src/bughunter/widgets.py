@@ -49,6 +49,7 @@ from .sampling import _final
 SETTLE_MS = 1_500
 STEP_MS = 400  # wait after changing a value, for the page to recalculate
 MAX_FIELDS_PER_PAGE = 6
+PAGE_LIMIT_S = 180  # the waits for a slow page with every field to test add up to about 70
 EMI_TOLERANCE = 0.01  # 1%
 
 HARNESS_JS = r"""
@@ -690,7 +691,7 @@ def _edge_values(f: dict) -> list[str]:
 async def run_widget_tests(urls: list[str], progress: Callable[[str], None] | None = None) -> list[WidgetPageReport]:
     from playwright.async_api import async_playwright
 
-    from .browser_checks import DESKTOP
+    from .browser_checks import DESKTOP, with_time_limit
 
     reports: list[WidgetPageReport] = []
     async with async_playwright() as pw:
@@ -704,12 +705,16 @@ async def run_widget_tests(urls: list[str], progress: Callable[[str], None] | No
                 report = WidgetPageReport(url)
                 page = await context.new_page()
                 try:
-                    await _test_page(page, report)
+                    await with_time_limit(page, _test_page(page, report), PAGE_LIMIT_S)
                 except Exception as exc:  # one odd page must not stop the audit
                     report.error = (str(exc).strip().splitlines() or [type(exc).__name__])[0][:200]
+                    # Keep the problems already found, but don't claim checks that never finished.
+                    report.fields_tested = []
+                    report.range_checked = report.leaks_checked = False
                 finally:
                     with suppress(Exception):
-                        report.submits_blocked = await page.evaluate("() => window.__bh ? window.__bh.submits : 0")
+                        report.submits_blocked = await with_time_limit(
+                            page, page.evaluate("() => window.__bh ? window.__bh.submits : 0"), 5)
                     await page.close()
                 reports.append(report)
         finally:

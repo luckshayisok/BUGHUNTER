@@ -17,6 +17,7 @@ from contextlib import suppress
 NAV_TIMEOUT_MS = 30_000
 CONTENT_TIMEOUT_MS = 6_000  # how long to wait for the app to draw something
 SETTLE_MS = 500
+READ_LIMIT_S = 50  # for the whole read; a frozen page ignores the waits above
 MIN_TEXT = 200  # characters of visible text that mean "the app has drawn the page"
 SKIPPED_RESOURCES = {"image", "media", "font"}
 
@@ -63,23 +64,30 @@ class Renderer:
     async def html(self, url: str) -> str | None:
         """The page's HTML after its scripts have run, or None if the browser couldn't load it."""
         from playwright.async_api import Error as PlaywrightError
-        from playwright.async_api import TimeoutError as PlaywrightTimeout
+
+        from .browser_checks import PageStuck, with_time_limit
 
         async with self._sem:
             page = await self._context.new_page()
             try:
-                await page.goto(url, wait_until="load", timeout=NAV_TIMEOUT_MS)
-                with suppress(PlaywrightTimeout):
-                    await page.wait_for_function(
-                        f"() => document.body && document.body.innerText.trim().length > {MIN_TEXT}",
-                        timeout=CONTENT_TIMEOUT_MS)
-                await page.wait_for_timeout(SETTLE_MS)
-                return await page.content()
-            except PlaywrightError:
+                return await with_time_limit(page, self._read(page, url), READ_LIMIT_S)
+            except (PlaywrightError, PageStuck):
                 return None
             finally:
                 with suppress(Exception):
                     await page.close()
+
+    @staticmethod
+    async def _read(page, url: str) -> str:
+        from playwright.async_api import TimeoutError as PlaywrightTimeout
+
+        await page.goto(url, wait_until="load", timeout=NAV_TIMEOUT_MS)
+        with suppress(PlaywrightTimeout):
+            await page.wait_for_function(
+                f"() => document.body && document.body.innerText.trim().length > {MIN_TEXT}",
+                timeout=CONTENT_TIMEOUT_MS)
+        await page.wait_for_timeout(SETTLE_MS)
+        return await page.content()
 
     async def close(self) -> None:
         for closer in (self._browser and self._browser.close, self._pw and self._pw.stop):

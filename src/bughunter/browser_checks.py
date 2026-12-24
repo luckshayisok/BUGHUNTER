@@ -8,6 +8,7 @@ measured; nothing is clicked, typed or submitted.
 
 from __future__ import annotations
 
+import asyncio
 import re
 from collections import defaultdict
 from contextlib import suppress
@@ -25,6 +26,7 @@ IDLE_TIMEOUT_MS = 8_000
 # desktop visit (which listens to the console) waits longer than the mobile one.
 DESKTOP_SETTLE_MS = 3_500
 MOBILE_SETTLE_MS = 1_500
+LAYOUT_LIMIT_S = 20
 # Third-party failures caused by our headless browser itself, not by the site.
 HEADLESS_NOISE = ("ERR_BLOCKED_BY_ORB", "ERR_BLOCKED_BY_CLIENT")
 PRELOAD_RE = re.compile(r"The resource (\S+) was preloaded using link preload but not used")
@@ -136,6 +138,33 @@ async def _load(page, url: str, settle_ms: int) -> str | None:
     return None
 
 
+class PageStuck(Exception):
+    """Work on a page ran past its time limit."""
+
+
+async def with_time_limit(page, work, limit_s: float):
+    """Await work on a page, but close the page and raise PageStuck if it takes too long.
+
+    Playwright has no timeout for evaluate() or content(), so a page whose JavaScript never stops
+    running would hang the audit. Closing the page is what frees those calls; cancelling alone isn't
+    enough, because cleanup code that talks to the page would hang again.
+    """
+    task = asyncio.ensure_future(work)
+    try:
+        await asyncio.wait({task}, timeout=limit_s)
+        if task.done():
+            return task.result()
+    finally:
+        if not task.done():
+            with suppress(Exception):
+                await page.close()
+            task.cancel()
+            await asyncio.wait({task}, timeout=5)
+            if task.done() and not task.cancelled():
+                task.exception()  # already explained by the time limit
+    raise PageStuck(f"not finished after {limit_s:g} seconds, so it was stopped; the page may have frozen")
+
+
 async def _desktop_visit(context, report: BrowserPageReport) -> None:
     page = await context.new_page()
 
@@ -172,8 +201,8 @@ async def _mobile_visit(context, report: BrowserPageReport) -> None:
         if error:
             report.layout_error = error
             return
-        report.layout = await page.evaluate(LAYOUT_JS)
-    except PlaywrightError as exc:
+        report.layout = await with_time_limit(page, page.evaluate(LAYOUT_JS), LAYOUT_LIMIT_S)
+    except (PlaywrightError, PageStuck) as exc:
         report.layout_error = str(exc).strip().splitlines()[0][:200]
     finally:
         await page.close()

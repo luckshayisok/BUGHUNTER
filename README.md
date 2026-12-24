@@ -25,7 +25,9 @@ Report: reports/example.com-20261205-2101.md
 
 **Crawl (fast, every page up to `--max-pages`)**
 - Broken internal links, with the page that links to them
-- Pages that crash with server errors, or never load
+- Pages that crash with server errors, or never load. A page that fails is tried twice more, 10 and
+  30 seconds later, so a site that was only busy or being deployed isn't reported (the retries stop
+  after 4 minutes, and the report shows how many tries each page got)
 - Sitemap health: dead URLs, URLs that redirect, unreadable sitemap files
 - Missing-page handling: soft 404s (unknown URLs answering 200), 404 pages with a misleading title
 - http:// to https:// redirect, and insecure http:// files on secure pages
@@ -68,6 +70,7 @@ Report: reports/example.com-20261205-2101.md
   or X's ad tags, it's reported with the parameter and network. Sending only the event name passes.
 - On sites with dozens of calculators, extra calculator pages are spread across loan types
   (home, car, fixed amounts) rather than taken from one section
+- A page that freezes the browser is stopped after 3 minutes and noted, and the audit carries on
 - Read-only form checks: phone fields that open a letter keyboard on phones, email fields
   without the email keyboard, fields with no label
 

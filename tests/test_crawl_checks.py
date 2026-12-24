@@ -65,7 +65,7 @@ def fake_site(request: httpx.Request) -> httpx.Response:
 
 
 def crawl():
-    crawler = Crawler("https://example.test", delay=0, transport=httpx.MockTransport(fake_site))
+    crawler = Crawler("https://example.test", delay=0, recheck_waits=(0, 0), transport=httpx.MockTransport(fake_site))
     return asyncio.run(crawler.run())
 
 
@@ -186,3 +186,56 @@ def test_malformed_link_is_reported_instead_of_crashing_the_audit():
     crawler = Crawler("https://typo.test", delay=0, render="never", transport=httpx.MockTransport(site))
     found = findings_by_check(asyncio.run(crawler.run()))
     assert "malformed address" in found["broken-external-links"].evidence[0]
+
+
+def test_error_that_clears_on_a_later_try_is_not_reported():
+    # Seen on a real site: nine pages answered 503 during the audit and 200 soon after.
+    loads: dict[str, int] = {}
+
+    def site(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        loads[path] = loads.get(path, 0) + 1
+        if path == "/":
+            return page("Home", "".join(f'<a href="/{p}">x</a>' for p in ("busy", "slow", "down", "dropped", "gone")))
+        if path == "/busy":  # fine on the second try, and only then does it show its own links
+            return httpx.Response(503) if loads[path] == 1 else page("Busy", '<a href="/behind">b</a>')
+        if path == "/behind":  # found by a retry, so it needs retries of its own
+            return httpx.Response(503) if loads[path] == 1 else page("Behind")
+        if path == "/slow":  # fine only on the third try
+            return httpx.Response(502) if loads[path] < 3 else page("Slow")
+        if path == "/dropped":
+            if loads[path] == 1:
+                raise httpx.ReadTimeout("slow", request=request)
+            return page("Dropped")
+        if path == "/down":
+            return httpx.Response(500)
+        return httpx.Response(404)
+
+    crawler = Crawler("https://busy.test", delay=0, recheck_waits=(0, 0), render="never",
+                      transport=httpx.MockTransport(site))
+    result = asyncio.run(crawler.run())
+    found = findings_by_check(result)
+
+    assert found["server-errors"].urls == ["https://busy.test/down"]
+    assert "500 on 3 tries" in found["server-errors"].evidence[0]
+    assert "unreachable-pages" not in found
+    for name in ("busy", "behind", "slow", "dropped"):
+        assert result.pages[f"https://busy.test/{name}"].title == name.title()
+    assert loads["/down"] == 3
+    assert loads["/gone"] == 1  # a 404 is a clear answer, so it isn't asked for again
+
+
+def test_rechecking_stops_when_the_time_for_it_is_up():
+    loads: dict[str, int] = {}
+
+    def site(request: httpx.Request) -> httpx.Response:
+        loads[request.url.path] = loads.get(request.url.path, 0) + 1
+        if request.url.path == "/":
+            return page("Home", '<a href="/down">x</a>')
+        return httpx.Response(500 if request.url.path == "/down" else 404)
+
+    crawler = Crawler("https://down.test", delay=0, recheck_waits=(0, 0), recheck_limit=0, render="never",
+                      transport=httpx.MockTransport(site))
+    found = findings_by_check(asyncio.run(crawler.run()))
+    assert loads["/down"] == 1
+    assert "500 on 1 try" in found["server-errors"].evidence[0]

@@ -26,6 +26,8 @@ from defusedxml import ElementTree as ET
 USER_AGENT = "AIBugHunter/0.1 (website audit tool)"
 MAX_SITEMAP_FILES = 60
 MAX_CRAWL_DELAY = 5.0
+RECHECK_WAITS = (10.0, 30.0)  # seconds before each new try of a page that failed
+RECHECK_LIMIT_S = 240.0
 
 # Paths with these endings are checked for status only, never downloaded and parsed.
 FILE_EXTENSIONS = (
@@ -185,6 +187,7 @@ class Page:
     in_sitemap: bool = False
     is_home: bool = False
     fetched: bool = False
+    tries: int = 0  # times it was asked for; a page that failed is tried again before it is reported
     linked_from: set[str] = field(default_factory=set)
     links: list[str] = field(default_factory=list)
     insecure_resources: list[str] = field(default_factory=list)
@@ -193,6 +196,11 @@ class Page:
     @property
     def is_html(self) -> bool:
         return "html" in self.content_type.lower()
+
+    @property
+    def may_be_temporary(self) -> bool:
+        """A server error or no answer at all, which an overloaded or restarting site gives for a while."""
+        return self.error is not None or (self.status is not None and self.status >= 500)
 
     @property
     def broken(self) -> bool:
@@ -316,6 +324,8 @@ class Crawler:
         progress: ProgressFn | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
         render: str = "auto",
+        recheck_waits: tuple[float, ...] = RECHECK_WAITS,
+        recheck_limit: float = RECHECK_LIMIT_S,
     ) -> None:
         if "://" not in start_url:
             start_url = "https://" + start_url
@@ -348,6 +358,8 @@ class Crawler:
         self.renderer = None
         self.rendered = 0
         self.render_note: str | None = None
+        self.recheck_waits = recheck_waits
+        self.recheck_limit = recheck_limit
 
     def _log(self, message: str) -> None:
         if self.progress:
@@ -421,6 +433,7 @@ class Crawler:
                 self._log(f"Crawling up to {self.max_pages} pages")
                 workers = [asyncio.create_task(self._worker()) for _ in range(self.concurrency)]
                 await self.queue.join()
+                await self._recheck_failures()  # before the workers stop: a page that recovers can link to new ones
                 for worker in workers:
                     worker.cancel()
                 await asyncio.gather(*workers, return_exceptions=True)
@@ -576,15 +589,22 @@ class Crawler:
         while True:
             url = await self.queue.get()
             try:
-                await self._crawl_page(url)
-            except Exception as exc:  # one bad page must never stop the crawl
-                self.pages[url].fetched = True
-                self.pages[url].error = f"crawler error: {exc!r}"[:200]
+                await self._try_page(url)
             finally:
                 self.queue.task_done()
                 self._done += 1
                 if self._done % 25 == 0:
                     self._log(f"Crawled {self._done}/{len(self.pages)} pages")
+
+    async def _try_page(self, url: str) -> None:
+        page = self.pages[url]
+        page.tries += 1
+        page.status = page.error = None
+        try:
+            await self._crawl_page(url)
+        except Exception as exc:  # one bad page must never stop the crawl
+            page.fetched = True
+            page.error = f"crawler error: {exc!r}"[:200]
 
     async def _crawl_page(self, url: str) -> None:
         page = self.pages[url]
@@ -625,6 +645,31 @@ class Crawler:
                 self._add_external(link, page.url)
 
     # ---- after the crawl
+
+    async def _recheck_failures(self) -> None:
+        """Ask again, later, for pages that gave a server error or no answer, before reporting them.
+
+        A site that is busy or being deployed answers 503 for a while and then recovers, so one failure
+        is not proof. Pages are asked for one at a time to avoid adding load. On a site with very many
+        failures the time limit ends this early; each page's number of tries is shown in the report.
+        """
+        deadline = time.monotonic() + self.recheck_limit
+        recovered = 0
+        for n, wait in enumerate(self.recheck_waits):
+            # Pages found through a recovered page join in with fewer tries than the rest.
+            while todo := [p for p in self.pages.values() if p.may_be_temporary and p.tries <= n + 1]:
+                if time.monotonic() + wait >= deadline:
+                    return
+                self._log(f"{len(todo)} pages failed to load; trying them again in {wait:g}s to make sure")
+                await asyncio.sleep(wait)
+                for page in todo:
+                    if time.monotonic() >= deadline:
+                        return
+                    await self._try_page(page.url)
+                    recovered += not page.may_be_temporary
+                await self.queue.join()
+        if recovered:
+            self._log(f"{recovered} of them loaded on a later try")
 
     async def _recheck_missing_titles(self) -> None:
         """Load each page that came back without a <title> once more before calling it missing.

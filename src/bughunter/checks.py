@@ -32,6 +32,10 @@ def _fetched(result: CrawlResult) -> list[Page]:
     return [p for p in result.pages.values() if p.fetched]
 
 
+def _tries(page: Page) -> str:
+    return "1 try" if page.tries == 1 else f"{page.tries} tries"
+
+
 def _where_linked(page: Page, result: CrawlResult) -> str:
     refs = sorted(page.linked_from)
     if not refs:
@@ -90,7 +94,7 @@ def check_broken_pages(result: CrawlResult) -> CheckOutcome:
             "These pages return a 5xx error: the server failed while building them. Check the server logs "
             "for these URLs.",
             urls=[p.url for p in server_errors],
-            evidence=[f"{p.url} -> {p.status}, {_where_linked(p, result)}" for p in server_errors],
+            evidence=[f"{p.url} -> {p.status} on {_tries(p)}, {_where_linked(p, result)}" for p in server_errors],
             demos=[Demo(server_errors[0].url, f"This page crashes with a {server_errors[0].status} server error.")],
         ))
     if unreachable:
@@ -100,7 +104,7 @@ def check_broken_pages(result: CrawlResult) -> CheckOutcome:
             f"Pages that could not be loaded at all ({len(unreachable)})",
             "The request failed before any response arrived (timeout, dropped connection or redirect loop).",
             urls=[p.url for p in unreachable],
-            evidence=[f"{p.url} -> {p.error}" for p in unreachable],
+            evidence=[f"{p.url} -> {p.error} ({_tries(p)})" for p in unreachable],
         ))
 
     note = None if findings else f"All {len(fetched)} internal URLs that were checked load without errors."
