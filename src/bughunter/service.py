@@ -165,7 +165,7 @@ def summary_text(data: dict, files: dict[str, str] | None = None, out_dir: Path 
         lines.append("")
     if len(findings) > max_findings:
         lines.append(f"…and {len(findings) - max_findings} more issues in the full report.")
-    for key in ("browser_note", "ai_note"):
+    for key in ("limit_note", "browser_note", "ai_note"):
         if data.get(key):
             lines.append(f"Note: {data[key]}")
     for note in data.get("widget_notes", []):

@@ -146,6 +146,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"  {i}. [{finding.severity.label}] {finding.title}")
     if len(findings) > 8:
         print(f"  …and {len(findings) - 8} more")
+    if report.crawl.limit_note:
+        print(f"  Note: {report.crawl.limit_note}")
     if report.browser_note:
         print(f"  Note: {report.browser_note}")
     if report.ai_note:

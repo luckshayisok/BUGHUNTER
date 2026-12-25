@@ -43,6 +43,7 @@ from typing import Callable
 from urllib.parse import unquote_plus
 
 from .crawler import CrawlResult, site_key
+from .limits import LIMIT_ERROR
 from .models import CheckOutcome, Demo, Finding, Severity
 from .sampling import _final
 
@@ -294,6 +295,7 @@ class WidgetPageReport:
     tracker_requests: list[str] = field(default_factory=list)  # blocked ad/analytics requests: URL and body, decoded
     leaks_checked: bool = False  # values were typed while the page had an ad network's tag running
     error: str | None = None
+    limited: dict | None = None  # headers of a reply that limited the audit while the page loaded
 
 
 # ------------------------------------------------------------------ numbers
@@ -717,13 +719,15 @@ async def run_widget_tests(urls: list[str], progress: Callable[[str], None] | No
                             page, page.evaluate("() => window.__bh ? window.__bh.submits : 0"), 5)
                     await page.close()
                 reports.append(report)
+                if report.limited is not None:
+                    break  # the site asked the audit to back off, so open no more pages
         finally:
             await browser.close()
     return reports
 
 
 async def _test_page(page, report: WidgetPageReport) -> None:
-    from .browser_checks import _load
+    from .browser_checks import _load, watch_for_limits
 
     errors: list[str] = []
     page.on("pageerror", lambda exc: errors.append(str(exc).strip().splitlines()[0][:200] if str(exc).strip() else "error"))
@@ -744,7 +748,10 @@ async def _test_page(page, report: WidgetPageReport) -> None:
             await route.continue_()
 
     await page.route("**/*", guard)
+    watch_for_limits(page, report)
     report.error = await _load(page, report.url, SETTLE_MS)
+    if report.limited is not None:  # a script that didn't arrive can break a calculator that works for visitors
+        report.error = LIMIT_ERROR
     if report.error:
         return
 

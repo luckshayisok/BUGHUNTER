@@ -14,6 +14,7 @@ from dataclasses import dataclass
 
 from .crawler import CrawlResult, Page
 from .models import CheckOutcome, Demo, Finding, Severity
+from .visibility import HIDDEN, HIDDEN_DETAIL, OPENABLE, OPENABLE_LABEL
 
 # Each pattern must match text a visitor sees, so false alarms stay rare.
 NUMBERISH = r"[₹$€£%\d]"
@@ -147,29 +148,53 @@ def check_visible_code(result: CrawlResult) -> CheckOutcome:
     )])
 
 
+def placeholders(text: str) -> list[tuple[str, re.Match]]:
+    """The first placeholder of each kind in a page's text."""
+    if find_visible_code(text):
+        return []  # "null" inside leaked code is reported by check_visible_code instead
+    return [(kind, match) for kind, pattern in PLACEHOLDER_PATTERNS if (match := pattern.search(text))]
+
+
 def check_placeholder_text(result: CrawlResult) -> CheckOutcome:
     hits: dict[str, list[str]] = defaultdict(list)  # kind -> evidence
     pages_hit: set[str] = set()
     demos: list[Demo] = []
+    hidden: dict[str, list[str]] = {}  # page URL -> evidence, for text no visitor sees when the page loads
     for page in text_pages(result):
-        if find_visible_code(page.text):
-            continue  # "null" inside leaked code is reported by check_visible_code instead
-        for kind, pattern in PLACEHOLDER_PATTERNS:
-            match = pattern.search(page.text)
-            if match:
-                hits[kind].append(f'{page.url}: "…{_context(page.text, match.start(), match.end())}…"')
+        for kind, match in placeholders(page.text):
+            quote = f'{page.url}: "…{_context(page.text, match.start(), match.end())}…"'
+            view = result.views.get(page.url)
+            state = view.text_state(dict(PLACEHOLDER_PATTERNS)[kind]) if view else None
+            if state == HIDDEN:
+                hidden.setdefault(page.url, []).append(quote)
+            else:
+                hits[kind].append(quote + (OPENABLE_LABEL if state == OPENABLE else ""))
                 pages_hit.add(page.url)
+                if state == OPENABLE:
+                    continue  # not on screen, so there is nothing to show in a video
                 shown = match.group().strip(" :=")
                 demos.append(Demo(page.url, f'The page shows "{shown}" where a real value should be.', highlight=shown))
 
+    findings: list[Finding] = []
+    if hidden:
+        findings.append(Finding(
+            "hidden-placeholder-text", Severity.LOW,
+            f"Placeholder text in hidden parts of pages ({len(hidden)} page{'s' if len(hidden) != 1 else ''})",
+            f"{HIDDEN_DETAIL} It is still in the page's code, where search engines can read it. Delete the "
+            "leftover section.",
+            urls=list(hidden), evidence=[line for lines in hidden.values() for line in lines],
+        ))
     if not hits:
+        if findings:
+            return CheckOutcome("placeholder-text", findings)
         return CheckOutcome("placeholder-text", [], "No page shows leaked placeholders like NaN, undefined or {{template}} tags.")
     kinds = ", ".join(sorted(hits))
     evidence = [line for kind in sorted(hits) for line in hits[kind]]
-    return CheckOutcome("placeholder-text", [Finding(
+    findings.insert(0, Finding(
         "placeholder-text", Severity.MEDIUM,
         f"Broken placeholder text visible on pages ({kinds})",
         "Visitors see raw programming values where real content should be, which usually means the data "
         "behind that part of the page failed to load or was calculated wrongly.",
         urls=sorted(pages_hit), evidence=evidence, demos=demos[:2],
-    )])
+    ))
+    return CheckOutcome("placeholder-text", findings)

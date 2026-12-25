@@ -14,6 +14,8 @@ from __future__ import annotations
 import asyncio
 from contextlib import suppress
 
+from .limits import SiteLimited, is_limit_reply
+
 NAV_TIMEOUT_MS = 30_000
 CONTENT_TIMEOUT_MS = 6_000  # how long to wait for the app to draw something
 SETTLE_MS = 500
@@ -62,7 +64,8 @@ class Renderer:
             await route.continue_()
 
     async def html(self, url: str) -> str | None:
-        """The page's HTML after its scripts have run, or None if the browser couldn't load it."""
+        """The page's HTML after its scripts have run, or None if the browser couldn't load it.
+        Raises SiteLimited if the site limited the page or a file it needs, so it may be incomplete."""
         from playwright.async_api import Error as PlaywrightError
 
         from .browser_checks import PageStuck, with_time_limit
@@ -81,12 +84,19 @@ class Renderer:
     async def _read(page, url: str) -> str:
         from playwright.async_api import TimeoutError as PlaywrightTimeout
 
+        from .crawler import site_key
+
+        limited: list[dict] = []
+        page.on("response", lambda r: limited.append(r.headers)
+                if is_limit_reply(r.status, r.headers) and site_key(r.url) == site_key(url) else None)
         await page.goto(url, wait_until="load", timeout=NAV_TIMEOUT_MS)
         with suppress(PlaywrightTimeout):
             await page.wait_for_function(
                 f"() => document.body && document.body.innerText.trim().length > {MIN_TEXT}",
                 timeout=CONTENT_TIMEOUT_MS)
         await page.wait_for_timeout(SETTLE_MS)
+        if limited:
+            raise SiteLimited(limited[0])
         return await page.content()
 
     async def close(self) -> None:

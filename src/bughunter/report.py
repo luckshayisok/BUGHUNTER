@@ -30,7 +30,10 @@ def coverage(report: AuditReport) -> dict:
     crawl = report.crawl
     external = list(crawl.external.values())
     return {
-        "pages_checked": sum(1 for p in crawl.pages.values() if p.fetched),
+        "pages_checked": len(crawl.pages) - len(crawl.unverified),
+        "pages_not_verified": len(crawl.unverified),
+        "limited_by_site": crawl.limit_replies > 0 or report.browser_limited,
+        "stopped_early_by_site": crawl.limit_stopped,
         "pages_not_checked_due_to_limit": crawl.not_crawled,
         "pages_rendered": crawl.rendered_pages,
         "sitemap_files": len(crawl.sitemaps_read),
@@ -38,6 +41,7 @@ def coverage(report: AuditReport) -> dict:
         "blocked_by_robots_txt": len(crawl.robots_blocked),
         "external_links_found": len(external),
         "external_links_checked": sum(1 for link in external if link.checked),
+        "visibility_pages": len(crawl.views),
         "browser_pages": len(report.browser_urls),
         "widget_pages": len(report.widget_urls),
         "widget_fields_tested": report.widget_fields_tested,
@@ -61,9 +65,11 @@ def to_markdown(report: AuditReport) -> str:
         f"{cov['browser_pages']} pages tested in a real browser · {cov['ai_pages_reviewed']} read by AI · "
         f"took {_duration(report.duration_s)}",
         "",
-        "## Summary",
-        "",
     ]
+    limits = [report.crawl.limit_note, report.browser_note if report.browser_limited else None]
+    if any(limits):
+        out += [f"> **Note:** {' '.join(filter(None, limits))}", ""]
+    out += ["## Summary", ""]
 
     if findings:
         counts = {s: sum(1 for f in findings if f.severity == s) for s in Severity}
@@ -93,6 +99,9 @@ def to_markdown(report: AuditReport) -> str:
     if cov["pages_rendered"]:
         out.append(f"- The site builds its pages with JavaScript, so {cov['pages_rendered']} pages were read in "
                    "Chromium after their scripts ran (links, titles and text as visitors see them).")
+    if cov["pages_not_verified"]:
+        out.append(f"- {cov['pages_not_verified']} more URLs were found but couldn't be checked, because the site "
+                   "(or the one they redirect to) limits automated visits.")
     if crawl_note := report.crawl.render_note:
         out.append(f"- {crawl_note}")
     if cov["pages_not_checked_due_to_limit"]:
@@ -102,6 +111,9 @@ def to_markdown(report: AuditReport) -> str:
         out.append(f"- {cov['blocked_by_robots_txt']} URLs were skipped because robots.txt asks crawlers not to visit them.")
     if cov["external_links_found"]:
         out.append(f"- Checked {cov['external_links_checked']} of {cov['external_links_found']} links to other websites.")
+    if cov["visibility_pages"]:
+        out.append(f"- Opened {cov['visibility_pages']} pages with broken links or placeholder text at desktop and "
+                   "phone width, to see whether visitors can see them.")
     if report.browser_urls:
         out.append(f"- Opened {len(report.browser_urls)} pages in Chromium, on desktop (1366px) and a phone (375px):")
         out += [f"  - {url}" for url in report.browser_urls]
@@ -138,6 +150,7 @@ def to_json(report: AuditReport) -> str:
             "root_url": report.root_url,
             "audited_at": report.started_at.isoformat(timespec="seconds"),
             "coverage": coverage(report),
+            "limit_note": report.crawl.limit_note,
             "findings": [f.to_dict() for f in report.findings],
             "passed": report.passed,
             "browser_pages": report.browser_urls,

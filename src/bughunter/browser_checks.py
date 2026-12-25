@@ -15,7 +15,8 @@ from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import Callable
 
-from .crawler import site_key
+from .crawler import RECHECK_WAITS, site_key
+from .limits import LIMIT_ERROR, MAX_RETRY_AFTER_S, is_limit_reply, retry_after_seconds
 from .models import CheckOutcome, Finding, Severity
 
 DESKTOP = {"viewport": {"width": 1366, "height": 768}}
@@ -100,9 +101,12 @@ class BrowserPageReport:
     failed_requests: list[tuple[str, str]] = field(default_factory=list)  # (file URL, reason)
     layout: dict | None = None
     layout_error: str | None = None
+    limited: dict | None = None  # headers of a reply that limited the audit; the page may be incomplete, so ignore it
 
 
-async def run_browser_checks(urls: list[str], progress: Callable[[str], None] | None = None) -> list[BrowserPageReport]:
+async def run_browser_checks(urls: list[str], progress: Callable[[str], None] | None = None,
+                             limit_wait: float = RECHECK_WAITS[0]) -> list[BrowserPageReport]:
+    """Open each page twice. If the site limits the audit, wait once; if it happens again, stop."""
     from playwright.async_api import async_playwright
 
     reports: list[BrowserPageReport] = []
@@ -116,8 +120,17 @@ async def run_browser_checks(urls: list[str], progress: Callable[[str], None] | 
                     progress(f"Browser check {i}/{len(urls)}: {url}")
                 report = BrowserPageReport(url)
                 await _desktop_visit(desktop, report)
-                await _mobile_visit(mobile, report)
+                if report.limited is None:
+                    await _mobile_visit(mobile, report)
                 reports.append(report)
+                if report.limited is not None and i < len(urls):
+                    asked = retry_after_seconds(report.limited)
+                    wait = limit_wait if asked is None else asked
+                    if wait > MAX_RETRY_AFTER_S or sum(r.limited is not None for r in reports) > 1:
+                        break
+                    if progress:
+                        progress(f"The site is limiting the audit; waiting {wait:g}s")
+                    await asyncio.sleep(wait)
         finally:
             await browser.close()
     return reports
@@ -129,9 +142,11 @@ async def _load(page, url: str, settle_ms: int) -> str | None:
     from playwright.async_api import TimeoutError as PlaywrightTimeout
 
     try:
-        await page.goto(url, wait_until="load", timeout=NAV_TIMEOUT_MS)
+        response = await page.goto(url, wait_until="load", timeout=NAV_TIMEOUT_MS)
     except PlaywrightError as exc:
         return str(exc).strip().splitlines()[0][:200]
+    if response is not None and is_limit_reply(response.status, response.headers):
+        return LIMIT_ERROR  # what loaded is the "too many requests" or challenge page, not this one
     with suppress(PlaywrightTimeout):
         await page.wait_for_load_state("networkidle", timeout=IDLE_TIMEOUT_MS)
     await page.wait_for_timeout(settle_ms)
@@ -165,6 +180,16 @@ async def with_time_limit(page, work, limit_s: float):
     raise PageStuck(f"not finished after {limit_s:g} seconds, so it was stopped; the page may have frozen")
 
 
+def watch_for_limits(page, report) -> None:
+    """Set report.limited if the site limits the page, or any file of its own that the page needs."""
+
+    def on_response(resp) -> None:
+        if is_limit_reply(resp.status, resp.headers) and site_key(resp.url) == site_key(report.url):
+            report.limited = report.limited or resp.headers
+
+    page.on("response", on_response)
+
+
 async def _desktop_visit(context, report: BrowserPageReport) -> None:
     page = await context.new_page()
 
@@ -173,7 +198,7 @@ async def _desktop_visit(context, report: BrowserPageReport) -> None:
             report.console.append((msg.type, msg.text))
 
     def on_response(resp) -> None:
-        if resp.status >= 400:
+        if resp.status >= 400 and not is_limit_reply(resp.status, resp.headers):
             req = resp.request
             if req.is_navigation_request() and req.frame == page.main_frame:
                 return  # the page itself; the crawl already reports its status
@@ -185,6 +210,7 @@ async def _desktop_visit(context, report: BrowserPageReport) -> None:
     page.on("console", on_console)
     page.on("pageerror", lambda exc: report.page_errors.append(getattr(exc, "message", None) or str(exc)))
     page.on("response", on_response)
+    watch_for_limits(page, report)
     page.on("requestfailed", on_request_failed)
     try:
         report.nav_error = await _load(page, report.url, DESKTOP_SETTLE_MS)
@@ -196,6 +222,7 @@ async def _mobile_visit(context, report: BrowserPageReport) -> None:
     from playwright.async_api import Error as PlaywrightError
 
     page = await context.new_page()
+    watch_for_limits(page, report)
     try:
         error = await _load(page, report.url, MOBILE_SETTLE_MS)
         if error:
@@ -226,6 +253,7 @@ def _pages_in(groups: dict[str, set[str]]) -> list[str]:
 
 
 def browser_findings(reports: list[BrowserPageReport], site: str) -> list[CheckOutcome]:
+    reports = [r for r in reports if r.limited is None]
     n = len(reports)
     if n == 0:
         return []

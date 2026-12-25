@@ -13,6 +13,7 @@ from .crawler import Crawler, CrawlResult, site_key
 from .llm import LLMClient, LLMConfig, LLMError
 from .models import CheckOutcome, Finding
 from .sampling import pick_browser_pages
+from .visibility import look_at_suspects
 from .widgets import pick_widget_pages, run_widget_tests, widget_findings
 
 
@@ -25,6 +26,7 @@ class AuditReport:
     crawl: CrawlResult
     browser_urls: list[str] = field(default_factory=list)
     browser_note: str | None = None  # why browser checks were skipped, if they were
+    browser_limited: bool = False  # the site limited the audit during the browser checks
     widget_urls: list[str] = field(default_factory=list)
     widget_fields_tested: int = 0
     widget_notes: list[str] = field(default_factory=list)
@@ -73,6 +75,9 @@ async def run_audit(
         render=render,
     )
     crawl = await crawler.run()
+    site_limited = crawl.limit_stopped  # then opening pages in a browser would only add to the load
+    if browser_pages > 0 and not site_limited:
+        await look_at_suspects(crawl, progress)
     report = AuditReport(
         site=site_key(crawl.root_url),
         root_url=crawl.root_url,
@@ -82,11 +87,20 @@ async def run_audit(
         outcomes=run_crawl_checks(crawl),
     )
 
-    if browser_pages > 0:
+    if site_limited:
+        report.browser_note = "Browser checks were skipped because the site was limiting the audit."
+    elif browser_pages > 0:
         report.browser_urls = pick_browser_pages(crawl, browser_pages)
         try:
             browser_reports = await run_browser_checks(report.browser_urls, progress)
             report.outcomes += browser_findings(browser_reports, report.site)
+            chosen = len(report.browser_urls)
+            report.browser_urls = [r.url for r in browser_reports if r.limited is None]
+            if len(report.browser_urls) < chosen:
+                report.browser_limited = True
+                report.browser_note = (f"The site limited the audit while pages were open in the browser, so only "
+                                       f"{len(report.browser_urls)} of {chosen} pages were checked there, and "
+                                       "calculator and form checks were skipped.")
         except Exception as exc:  # e.g. Chromium not installed; the crawl results are still useful
             first_line = str(exc).strip().splitlines()[0] if str(exc).strip() else type(exc).__name__
             report.browser_note = f"Browser checks were skipped: {first_line}"

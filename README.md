@@ -28,6 +28,12 @@ Report: reports/example.com-20261205-2101.md
 - Pages that crash with server errors, or never load. A page that fails is tried twice more, 10 and
   30 seconds later, so a site that was only busy or being deployed isn't reported (the retries stop
   after 4 minutes, and the report shows how many tries each page got)
+- Sites that limit the audit: a 429 ("too many requests") or a Cloudflare challenge is never reported
+  as a broken page. The crawl waits as long as `Retry-After` asks (10 to 30 seconds if it doesn't say),
+  leaves more time between requests, and asks for the page again later. If the site says it a fourth
+  time, or asks for a wait of over 2 minutes, the crawl stops and browser checks are skipped. The top
+  of the report then says that coverage is partial and how many pages weren't checked. Cloudflare's own
+  addresses (`/cdn-cgi/`, including its decoy pages) are never crawled
 - Sitemap health: dead URLs, URLs that redirect, unreadable sitemap files
 - Missing-page handling: soft 404s (unknown URLs answering 200), 404 pages with a misleading title
 - http:// to https:// redirect, and insecure http:// files on secure pages
@@ -76,7 +82,13 @@ Report: reports/example.com-20261205-2101.md
 
 **Page text (no AI needed)**
 - Raw source code printed on the page (e.g. a widget whose `<script>` tags a CMS stripped)
-- Leaked placeholders: `NaN`, `undefined`, `null`, `{{price}}`, `[object Object]`, `₹∞`
+- Leaked placeholders: `NaN`, `undefined`, `null`, `{{price}}`, `[object Object]`, `₹∞`, lorem ipsum
+
+**Hidden text and links**
+- Pages with placeholder text or broken internal links (up to 8) are opened in Chromium at desktop and
+  phone width. What CSS hides at both widths is reported separately, as Low and "hidden from visitors".
+  If it sits in something people open (a menu, tab, dialog or carousel) it keeps its severity and the
+  evidence says so. When this can't be told, for example with `--browser-pages 0`, it's reported as usual.
 
 **AI review (optional, any OpenAI-compatible model)**
 - Typos, broken sentences, numbers that don't add up, stale dates
@@ -179,7 +191,8 @@ OpenAI-compatible server with `--ai-base-url http://host:8000/v1 --ai-model name
   touched. A calculator that asks the server for its results isn't judged, because the blocking
   could cause what it shows.
 - **Polite.** It respects robots.txt (including `Crawl-delay`), spaces out requests
-  (`--delay`, default 0.25s) and caps parallel requests (`--concurrency`, default 4).
+  (`--delay`, default 0.25s) and caps parallel requests (`--concurrency`, default 4). When a site
+  limits it, it slows down or stops, and never tries to get around bot protection.
 
 ## Setup
 
@@ -210,11 +223,12 @@ pytest
 ```
 
 The tests crawl a fake site with planted bugs (no network access) and check that each one is
-reported, and that known false positives (bot blocks, cancelled requests, titles streamed
-into `<body>`) are not. Calculator tests run real Chromium against local buggy, wrong, correct
-and server-side calculators and a self-submitting lead form, and the local server confirms it
-never received a single submission. The MCP server is tested through a real MCP client, and the
-web page through its API, including the requests it must refuse.
+reported, and that known false positives (bot blocks, rate limits, cancelled requests, titles
+streamed into `<body>`, content no visitor can see) are not. Calculator tests run real Chromium
+against local buggy, wrong, correct and server-side calculators and a self-submitting lead form,
+and the local server confirms it never received a single submission. The MCP server is tested
+through a real MCP client, and the web page through its API, including the requests it must
+refuse.
 
 ## Roadmap
 

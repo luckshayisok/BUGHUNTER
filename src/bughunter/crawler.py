@@ -15,7 +15,7 @@ import secrets
 import time
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Callable
+from typing import TYPE_CHECKING, Callable, Mapping
 from urllib.parse import urljoin, urlsplit, urlunsplit
 from urllib.robotparser import RobotFileParser
 
@@ -23,11 +23,18 @@ import httpx
 from bs4 import BeautifulSoup
 from defusedxml import ElementTree as ET
 
+from .limits import LIMIT_ERROR, MAX_RETRY_AFTER_S, SiteLimited, is_limit_reply, is_protection_url, retry_after_seconds
+
+if TYPE_CHECKING:
+    from .visibility import PageView
+
 USER_AGENT = "AIBugHunter/0.1 (website audit tool)"
 MAX_SITEMAP_FILES = 60
 MAX_CRAWL_DELAY = 5.0
 RECHECK_WAITS = (10.0, 30.0)  # seconds before each new try of a page that failed
 RECHECK_LIMIT_S = 240.0
+SLOWED_DELAY = 1.0  # seconds between requests after a site's first 429; doubled each time it says so again
+LIMIT_ROUNDS = 4  # the crawl waits and slows down each time the site limits it, and stops at this one
 
 # Paths with these endings are checked for status only, never downloaded and parsed.
 FILE_EXTENSIONS = (
@@ -152,10 +159,8 @@ def extract_page_info(html: str, page_url: str) -> PageInfo:
     title_tag = next((t for t in soup.find_all("title") if t.find_parent("svg") is None), None)
     title = title_tag.get_text(" ", strip=True) if title_tag else None
 
-    # Cloudflare hides email addresses behind /cdn-cgi/l/email-protection links and its script turns
-    # them back into mailto: links in the browser, so they aren't broken links for visitors.
-    links = _dedupe(normalize_url(a["href"], base) for a in soup.find_all("a", href=True)
-                    if "/cdn-cgi/l/email-protection" not in a["href"])
+    links = _dedupe(normalize_url(a["href"], base) for a in soup.find_all("a", href=True))
+    links = [link for link in links if not is_protection_url(link)]
 
     resources: list[str | None] = []
     for tag, attr in RESOURCE_TAGS:
@@ -187,6 +192,7 @@ class Page:
     in_sitemap: bool = False
     is_home: bool = False
     fetched: bool = False
+    unverified: bool = False  # the site limited the audit, so what came back says nothing about the page
     tries: int = 0  # times it was asked for; a page that failed is tried again before it is reported
     linked_from: set[str] = field(default_factory=set)
     links: list[str] = field(default_factory=list)
@@ -199,8 +205,9 @@ class Page:
 
     @property
     def may_be_temporary(self) -> bool:
-        """A server error or no answer at all, which an overloaded or restarting site gives for a while."""
-        return self.error is not None or (self.status is not None and self.status >= 500)
+        """A server error or no answer at all, which an overloaded or restarting site gives for a while,
+        or a reply that only limits the audit."""
+        return self.unverified or self.error is not None or (self.status is not None and self.status >= 500)
 
     @property
     def broken(self) -> bool:
@@ -266,6 +273,31 @@ class CrawlResult:
     duration_s: float
     rendered_pages: int = 0  # pages read in a browser because the site builds them with JavaScript
     render_note: str | None = None  # why they couldn't be, when the site needed it
+    limit_replies: int = 0  # times the site answered 429 or with a bot-protection challenge
+    limit_stopped: bool = False  # the crawl gave up early because those replies went on
+    sitemap_unverified: bool = False  # a sitemap couldn't be read for the same reason
+    # Page URL -> which of its text and links are on screen; only for the pages visibility.py opened.
+    views: dict[str, PageView] = field(default_factory=dict)
+
+    @property
+    def unverified(self) -> list[Page]:
+        """Pages that were found but that the site didn't let the audit check."""
+        return [p for p in self.pages.values() if p.unverified or not p.fetched]
+
+    @property
+    def limit_note(self) -> str | None:
+        """What to tell the reader when the site limited the audit."""
+        if not self.limit_replies:
+            return None
+        times = "once" if self.limit_replies == 1 else f"{self.limit_replies} times"
+        note = f"The site limited this audit: it answered {times} with \"too many requests\" or a bot-protection check. "
+        missed = len(self.unverified)
+        if not missed and not self.limit_stopped and not self.sitemap_unverified:
+            return note + "The audit slowed down, and every page it had found was then checked."
+        note += "The audit slowed down" + (" and then stopped crawling" if self.limit_stopped else "") + ", so "
+        if missed:
+            note += f"{missed} of the {len(self.pages)} pages it found could not be checked and "
+        return note + "coverage is partial. Those replies are not bugs and are not reported as broken pages."
 
     @property
     def home(self) -> Page | None:
@@ -277,18 +309,19 @@ class RateLimiter:
 
     def __init__(self, interval: float) -> None:
         self.interval = interval
+        self.paused_until = 0.0
         self._next = 0.0
         self._lock = asyncio.Lock()
 
+    def pause(self, seconds: float) -> None:
+        """Start no request for this long. Requests already waiting their turn wait too."""
+        self.paused_until = max(self.paused_until, time.monotonic() + seconds)
+
     async def wait(self) -> None:
-        if self.interval <= 0:
-            return
         async with self._lock:
-            now = time.monotonic()
-            if self._next > now:
-                await asyncio.sleep(self._next - now)
-                now = self._next
-            self._next = now + self.interval
+            while (left := max(self._next, self.paused_until) - time.monotonic()) > 0:
+                await asyncio.sleep(left)
+            self._next = time.monotonic() + self.interval
 
 
 def describe_error(exc: Exception) -> str:
@@ -360,6 +393,10 @@ class Crawler:
         self.render_note: str | None = None
         self.recheck_waits = recheck_waits
         self.recheck_limit = recheck_limit
+        self.limit_replies = 0
+        self.limit_rounds = 0
+        self.limit_stopped = False
+        self.sitemap_unverified = False
 
     def _log(self, message: str) -> None:
         if self.progress:
@@ -367,30 +404,86 @@ class Crawler:
 
     # ---- networking
 
+    def _is_own(self, url: str) -> bool:
+        return site_key(url) == self.site
+
+    def _limiter_for(self, url: str) -> RateLimiter:
+        """Slowing down for the audited site mustn't slow down the checks of links to other websites."""
+        return self.limiter if self._is_own(url) else self.other_limiter
+
     async def _request(self, url: str, method: str = "GET") -> tuple[httpx.Response | None, str | None, int]:
-        await self.limiter.wait()
         async with self.sem:
+            await self._limiter_for(url).wait()
+            if self.limit_stopped and self._is_own(url):
+                return None, LIMIT_ERROR, 0
             started = time.monotonic()
             try:
                 resp = await self.client.request(method, url)
-                return resp, None, int((time.monotonic() - started) * 1000)
             except REQUEST_ERRORS as exc:
                 return None, describe_error(exc), int((time.monotonic() - started) * 1000)
+            self._heed_limit(resp, started)
+            return resp, None, int((time.monotonic() - started) * 1000)
 
-    async def _status_only(self, url: str) -> tuple[int | None, str | None]:
-        """Status code without downloading the body: HEAD, then a streamed GET if HEAD is refused."""
+    async def _request_patiently(self, url: str) -> tuple[httpx.Response | None, str | None, int]:
+        """Like _request, but asks once more, after the pause, if the site limited the first try.
+
+        For the one-off requests; pages get their new tries from _recheck_failures. If the site limits
+        the second try too, there is no response.
+        """
+        for _ in range(2):
+            resp, err, ms = await self._request(url)
+            if resp is None or not is_limit_reply(resp.status_code, resp.headers):
+                return resp, err, ms
+        return None, LIMIT_ERROR, ms
+
+    async def _status_only(self, url: str) -> tuple[int | None, str | None, bool]:
+        """(status, error, whether the site limited the audit) without downloading the body: HEAD, then a
+        streamed GET if HEAD is refused."""
         resp, err, _ = await self._request(url, "HEAD")
         if resp is not None and resp.status_code < 400:
-            return resp.status_code, None
-        await self.limiter.wait()
+            return resp.status_code, None, is_limit_reply(resp.status_code, resp.headers)
+        if self._is_own(url) and (self.limit_stopped or (
+                resp is not None and is_limit_reply(resp.status_code, resp.headers))):
+            return resp.status_code if resp is not None else None, err, True
         async with self.sem:
+            await self._limiter_for(url).wait()
+            started = time.monotonic()
             try:
                 async with self.client.stream("GET", url) as streamed:
-                    return streamed.status_code, None
+                    self._heed_limit(streamed, started)
+                    return streamed.status_code, None, is_limit_reply(streamed.status_code, streamed.headers)
             except REQUEST_ERRORS as exc:
                 if resp is not None:
-                    return resp.status_code, None
-                return None, describe_error(exc)
+                    return resp.status_code, None, False
+                return None, describe_error(exc), False
+
+    def _heed_limit(self, resp: httpx.Response, started: float) -> None:
+        if self._is_own(str(resp.url)) and is_limit_reply(resp.status_code, resp.headers):
+            self._slow_down(resp.headers, started)
+
+    def _slow_down(self, headers: Mapping[str, str], started: float) -> None:
+        """The site told the audit to back off: pause, then go slower, and stop if it keeps saying so."""
+        self.limit_replies += 1
+        asked = retry_after_seconds(headers)
+        if self.limit_stopped:
+            return
+        if self.limit_rounds and started < self.limiter.paused_until:
+            # Sent before the last pause began, so it doesn't show that slowing down failed.
+            if asked is not None and asked <= MAX_RETRY_AFTER_S:
+                self.limiter.pause(asked)
+            return
+        self.limit_rounds += 1
+        waits = self.recheck_waits or (0.0,)
+        wait = asked if asked is not None else waits[min(self.limit_rounds, len(waits)) - 1]
+        if self.limit_rounds >= LIMIT_ROUNDS or wait > MAX_RETRY_AFTER_S:
+            self.limit_stopped = True
+            self._log("The site keeps limiting the audit, so the crawl stops here")
+            return
+        slower = min(max(self.limiter.interval * 2, SLOWED_DELAY), MAX_CRAWL_DELAY)
+        self.limiter.interval = max(self.limiter.interval, slower)
+        self.limiter.pause(wait)
+        self._log(f"The site is limiting the audit; waiting {wait:g}s, then leaving "
+                  f"{self.limiter.interval:g}s between requests")
 
     # ---- main entry point
 
@@ -406,11 +499,15 @@ class Crawler:
         ) as client:
             self.client = client
             self.limiter = RateLimiter(self.delay)
+            self.other_limiter = RateLimiter(self.delay)  # for other websites
             self.sem = asyncio.Semaphore(self.concurrency)
             self.queue: asyncio.Queue[str] = asyncio.Queue()
 
             self._log(f"Opening {self.start_url}")
-            resp, err, ms = await self._request(self.start_url)
+            resp, err, ms = await self._request_patiently(self.start_url)
+            if resp is None and err == LIMIT_ERROR:
+                raise CrawlError(f"{self.start_url} is limiting automated visits, so it could not be audited; "
+                                 "try again later")
             if resp is None:
                 raise CrawlError(f"Could not open {self.start_url}: {err}")
             if resp.status_code >= 400:
@@ -426,7 +523,9 @@ class Crawler:
             self.pages[self.root_url] = home
             try:
                 await self._start_renderer_if_needed(resp)
-                self._process(home, resp, ms, parse=True, html=await self._html_of(resp))  # its links go first
+                html = await self._html_of(resp)
+                self._process(home, resp, ms, parse=True, html=html if html is not None else resp.text)  # its links go first
+                home.unverified = html is None  # the site limited the browser, so read it again later
 
                 await self._load_sitemaps(origin)
 
@@ -438,6 +537,7 @@ class Crawler:
                     worker.cancel()
                 await asyncio.gather(*workers, return_exceptions=True)
                 await self._recheck_missing_titles()
+                self._doubt_unconfirmed_failures()
             finally:
                 if self.renderer is not None:
                     await self.renderer.close()
@@ -462,6 +562,9 @@ class Crawler:
             duration_s=time.monotonic() - started,
             rendered_pages=self.rendered,
             render_note=self.render_note,
+            limit_replies=self.limit_replies,
+            limit_stopped=self.limit_stopped,
+            sitemap_unverified=self.sitemap_unverified,
         )
 
     # ---- sites that build their pages with JavaScript
@@ -486,14 +589,22 @@ class Crawler:
         self.renderer = renderer
         self._log("The site builds its pages with JavaScript; reading them in a browser")
 
-    async def _html_of(self, resp: httpx.Response) -> str:
-        """The page as a visitor's browser shows it when rendering is on, else the HTML as served."""
+    async def _html_of(self, resp: httpx.Response) -> str | None:
+        """The page as a visitor's browser shows it when rendering is on, else the HTML as served.
+        None if the site limited the browser, so the page couldn't be read properly."""
         final = normalize_url(str(resp.url))
         if (self.renderer is None or resp.status_code >= 400 or "html" not in resp.headers.get("content-type", "")
                 or final is None or site_key(final) != self.site):
             return resp.text
         await self.limiter.wait()
-        html = await self.renderer.html(str(resp.url))
+        if self.limit_stopped:
+            return None
+        started = time.monotonic()
+        try:
+            html = await self.renderer.html(str(resp.url))
+        except SiteLimited as exc:
+            self._slow_down(exc.headers, started)
+            return None
         if html is None:
             return resp.text
         self.rendered += 1
@@ -504,7 +615,9 @@ class Crawler:
     async def _load_robots(self, origin: str) -> None:
         robots = RobotFileParser()
         robots.set_url(origin + "/robots.txt")
-        resp, _, _ = await self._request(origin + "/robots.txt")
+        resp, err, _ = await self._request_patiently(origin + "/robots.txt")
+        if err == LIMIT_ERROR:
+            self.limit_stopped = True  # the site's rules for crawlers can't be read, so don't crawl it
         if resp is not None and resp.status_code == 200 and "html" not in resp.headers.get("content-type", ""):
             robots.parse(resp.text.splitlines())
         else:
@@ -515,6 +628,7 @@ class Crawler:
         crawl_delay = robots.crawl_delay(USER_AGENT)
         if crawl_delay:
             self.limiter.interval = max(self.limiter.interval, min(float(crawl_delay), MAX_CRAWL_DELAY))
+            self.other_limiter.interval = max(self.delay, min(float(crawl_delay), MAX_CRAWL_DELAY))
             self._log(f"robots.txt asks for {crawl_delay}s between requests; using {self.limiter.interval}s")
 
     async def _load_sitemaps(self, origin: str) -> None:
@@ -531,7 +645,10 @@ class Crawler:
             if url is None or url in seen:
                 continue
             seen.add(url)
-            resp, err, _ = await self._request(url)
+            resp, err, _ = await self._request_patiently(url)
+            if err == LIMIT_ERROR:
+                self.sitemap_unverified = True
+                continue
             if resp is None or resp.status_code >= 400:
                 if required:
                     self.sitemap_errors.append(f"{url} -> {err or resp.status_code}")
@@ -563,6 +680,8 @@ class Crawler:
     # ---- crawling
 
     def _enqueue(self, url: str, referrer: str | None = None, from_sitemap: bool = False) -> None:
+        if is_protection_url(url):
+            return
         page = self.pages.get(url)
         if page is not None:
             if referrer:
@@ -597,9 +716,12 @@ class Crawler:
                     self._log(f"Crawled {self._done}/{len(self.pages)} pages")
 
     async def _try_page(self, url: str) -> None:
+        if self.limit_stopped:
+            return
         page = self.pages[url]
         page.tries += 1
         page.status = page.error = None
+        page.unverified = False
         try:
             await self._crawl_page(url)
         except Exception as exc:  # one bad page must never stop the crawl
@@ -609,14 +731,19 @@ class Crawler:
     async def _crawl_page(self, url: str) -> None:
         page = self.pages[url]
         if looks_like_file(url):
-            page.status, page.error = await self._status_only(url)
+            page.status, page.error, page.unverified = await self._status_only(url)
             page.fetched = True
             return
         resp, err, ms = await self._request(url)
         if resp is None:
             page.fetched, page.error, page.elapsed_ms = True, err, ms
+            page.unverified = err == LIMIT_ERROR
             return
-        self._process(page, resp, ms, parse=True, html=await self._html_of(resp))
+        html = await self._html_of(resp)
+        if html is None:
+            page.fetched = page.unverified = True
+            return
+        self._process(page, resp, ms, parse=True, html=html)
 
     def _process(self, page: Page, resp: httpx.Response, elapsed_ms: int, parse: bool,
                  html: str | None = None) -> None:
@@ -626,7 +753,8 @@ class Crawler:
         page.final_url = str(resp.url)
         page.redirects = _redirect_chain(resp)
         page.content_type = resp.headers.get("content-type", "")
-        if not parse or page.status >= 400 or not page.is_html:
+        page.unverified = is_limit_reply(resp.status_code, resp.headers) or is_protection_url(page.final_url)
+        if not parse or page.unverified or page.status >= 400 or not page.is_html:
             return
         final = normalize_url(str(resp.url))
         if final is None or site_key(final) != self.site:
@@ -650,7 +778,7 @@ class Crawler:
         """Ask again, later, for pages that gave a server error or no answer, before reporting them.
 
         A site that is busy or being deployed answers 503 for a while and then recovers, so one failure
-        is not proof. Pages are asked for one at a time to avoid adding load. On a site with very many
+        is not proof. Neither is a reply that only limits the audit (429). Pages are asked for one at a time to avoid adding load. On a site with very many
         failures the time limit ends this early; each page's number of tries is shown in the report.
         """
         deadline = time.monotonic() + self.recheck_limit
@@ -658,18 +786,28 @@ class Crawler:
         for n, wait in enumerate(self.recheck_waits):
             # Pages found through a recovered page join in with fewer tries than the rest.
             while todo := [p for p in self.pages.values() if p.may_be_temporary and p.tries <= n + 1]:
-                if time.monotonic() + wait >= deadline:
+                if self.limit_stopped or time.monotonic() + wait >= deadline:
                     return
                 self._log(f"{len(todo)} pages failed to load; trying them again in {wait:g}s to make sure")
                 await asyncio.sleep(wait)
                 for page in todo:
-                    if time.monotonic() >= deadline:
+                    if self.limit_stopped or time.monotonic() >= deadline:
                         return
                     await self._try_page(page.url)
                     recovered += not page.may_be_temporary
                 await self.queue.join()
         if recovered:
             self._log(f"{recovered} of them loaded on a later try")
+
+    def _doubt_unconfirmed_failures(self) -> None:
+        """If the crawl stopped early, a page that failed on its only try was never asked for again.
+
+        Many sites limit visitors with a 503 or by dropping the connection, so that one failure is more
+        likely the site limiting the audit than a page that is down.
+        """
+        if self.limit_stopped:
+            for page in self.pages.values():
+                page.unverified = page.unverified or (page.may_be_temporary and page.tries < 2)
 
     async def _recheck_missing_titles(self) -> None:
         """Load each page that came back without a <title> once more before calling it missing.
@@ -686,10 +824,11 @@ class Crawler:
         self._log(f"{len(todo)} pages had no title; loading them again to make sure")
         found = 0
         for page in todo:
-            resp, _, _ = await self._request(page.final_url or page.url)
+            resp, _, _ = await self._request_patiently(page.final_url or page.url)
             if resp is None or resp.status_code >= 400 or "html" not in resp.headers.get("content-type", ""):
                 continue
-            title = extract_page_info(await self._html_of(resp), str(resp.url)).title
+            html = await self._html_of(resp)
+            title = extract_page_info(html, str(resp.url)).title if html is not None else None
             if title:
                 page.title = title
                 found += 1
@@ -713,7 +852,7 @@ class Crawler:
             return resp.text
 
         async def check(link: LinkStatus) -> None:
-            link.status, link.error = await self._status_only(link.url)
+            link.status, link.error, _ = await self._status_only(link.url)
             link.checked = True
             if link.status == 404:
                 parts = urlsplit(link.url)
@@ -731,7 +870,7 @@ class Crawler:
     async def _probe_missing_page(self, origin: str) -> Probe:
         """Ask for a page that cannot exist and see whether the site admits it is missing."""
         probe = Probe(f"{origin}/bughunter-missing-{secrets.token_hex(5)}")
-        resp, err, _ = await self._request(probe.url)
+        resp, err, _ = await self._request_patiently(probe.url)
         if resp is None:
             probe.error = err
             return probe
@@ -746,7 +885,7 @@ class Crawler:
         if not self.root_url.startswith("https://"):
             return None
         probe = Probe("http://" + urlsplit(self.root_url).netloc + "/")
-        resp, err, _ = await self._request(probe.url)
+        resp, err, _ = await self._request_patiently(probe.url)
         if resp is None:
             probe.error = err
             return probe

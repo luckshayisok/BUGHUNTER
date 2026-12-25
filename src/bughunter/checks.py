@@ -7,6 +7,7 @@ from collections import defaultdict
 from .content import check_placeholder_text, check_visible_code
 from .crawler import CrawlResult, Page, normalize_url, site_key
 from .models import CheckOutcome, Demo, Finding, Severity
+from .visibility import HIDDEN, HIDDEN_DETAIL, OPENABLE, OPENABLE_LABEL, VISIBLE, link_state, linking_pages
 
 SLOW_PAGE_MS = 3000
 # Sites often answer automated checks with these even when the link works for people.
@@ -29,7 +30,8 @@ def run_crawl_checks(result: CrawlResult) -> list[CheckOutcome]:
 
 
 def _fetched(result: CrawlResult) -> list[Page]:
-    return [p for p in result.pages.values() if p.fetched]
+    """Pages whose reply says something about the page. A 429 or a bot-protection challenge doesn't."""
+    return [p for p in result.pages.values() if p.fetched and not p.unverified]
 
 
 def _tries(page: Page) -> str:
@@ -47,7 +49,9 @@ def _where_linked(page: Page, result: CrawlResult) -> str:
 
 def _broken_link_demos(page, result: CrawlResult) -> list[Demo]:
     """Outline the link on the page that has it, then open where it goes."""
-    source = result.root_url if result.root_url in page.linked_from else sorted(page.linked_from)[0]
+    sources = linking_pages(page, result)
+    source = next((url for url in sources if url in result.views
+                   and result.views[url].link_state(page.url) == VISIBLE), sources[0])
     return [
         Demo(source, "This link is on the page, so visitors click it…", link=page.url),
         Demo(page.url, f"…and it leads to a {page.status} error page."),
@@ -58,7 +62,10 @@ def check_broken_pages(result: CrawlResult) -> CheckOutcome:
     fetched = _fetched(result)
     broken = [p for p in fetched if p.broken]
     client_errors = [p for p in broken if p.status is not None and 400 <= p.status < 500]
-    linked = [p for p in client_errors if p.linked_from]
+    states = {p.url: link_state(p, result) for p in client_errors if p.linked_from}
+    linked = [p for p in client_errors if p.linked_from and states[p.url] != HIDDEN]
+    linked.sort(key=lambda p: states[p.url] == OPENABLE)  # the video shows the first one, so it must be on screen
+    hidden = [p for p in client_errors if states.get(p.url) == HIDDEN]
     sitemap_only = [p for p in client_errors if not p.linked_from and p.in_sitemap]
     server_errors = [p for p in broken if p.status is not None and p.status >= 500]
     unreachable = [p for p in broken if p.status is None]
@@ -73,8 +80,22 @@ def check_broken_pages(result: CrawlResult) -> CheckOutcome:
             "Visitors who click these links land on an error page. Fix the link, or redirect the old address "
             "to the page that replaced it.",
             urls=[p.url for p in linked],
-            evidence=[f"{p.url} -> {p.status}, {_where_linked(p, result)}" for p in linked],
-            demos=_broken_link_demos(linked[0], result),
+            evidence=[f"{p.url} -> {p.status}, {_where_linked(p, result)}"
+                      + (OPENABLE_LABEL if states[p.url] == OPENABLE else "") for p in linked],
+            demos=_broken_link_demos(linked[0], result) if states[linked[0].url] != OPENABLE else [],
+        ))
+    if hidden:
+        def seen_on(p: Page) -> str:
+            n = sum(url in result.views for url in p.linked_from)
+            return f"hidden on every linking page that was opened ({n} of {len(p.linked_from)})"
+
+        findings.append(Finding(
+            "hidden-broken-links", Severity.LOW,
+            f"Broken internal links hidden from visitors ({len(hidden)})",
+            f"{HIDDEN_DETAIL} Search engines still follow these links to error pages. Delete the leftover "
+            "section or fix the links.",
+            urls=[p.url for p in hidden],
+            evidence=[f"{p.url} -> {p.status}, {_where_linked(p, result)}; {seen_on(p)}" for p in hidden],
         ))
     if sitemap_only:
         findings.append(Finding(
@@ -171,7 +192,7 @@ def _says_not_found(title: str | None) -> bool:
 
 def check_sitemap(result: CrawlResult) -> CheckOutcome:
     findings: list[Finding] = []
-    if not result.sitemaps_read and not result.sitemap_errors:
+    if not result.sitemaps_read and not result.sitemap_errors and not result.sitemap_unverified:
         findings.append(Finding(
             "no-sitemap", Severity.LOW,
             "No XML sitemap found",
@@ -197,7 +218,7 @@ def check_sitemap(result: CrawlResult) -> CheckOutcome:
         ))
 
     note = None
-    if not findings and result.sitemaps_read:
+    if not findings and result.sitemaps_read and not result.sitemap_unverified:
         note = (f"{len(result.sitemaps_read)} sitemap file(s) list {len(result.sitemap_urls)} URLs, and every "
                 "one that was checked loads directly.")
     return CheckOutcome("sitemap", findings, note)

@@ -177,7 +177,7 @@ async function showReport(name) {
     ? el("a", { href: `/files/${encodeURIComponent(files[kind])}?download=1` }, el("button", { type: "button", class: "ghost", text: label }))
     : null;
 
-  const notes = [report.browser_note, report.ai_note, ...(report.widget_notes || [])].filter(Boolean);
+  const notes = [report.limit_note, report.browser_note, report.ai_note, ...(report.widget_notes || [])].filter(Boolean);
   main.replaceChildren(el("section", { class: "report" },
     el("div", { class: "report-head" },
       el("div", {},
