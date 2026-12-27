@@ -144,13 +144,13 @@ def streamed_title_page(title: str) -> str:
 def test_title_streamed_late_in_body_is_found():
     from bughunter.crawler import extract_page_info
 
-    html = streamed_title_page("1Password employees | Kello")
+    html = streamed_title_page("Acme employees | Example")
     assert html.index("<title>") > 56_000
-    assert extract_page_info(html, "https://late.test/").title == "1Password employees | Kello"
+    assert extract_page_info(html, "https://late.test/").title == "Acme employees | Example"
 
 
 def test_title_missing_only_on_first_load_is_not_reported():
-    # kello.ai, 22 Dec 2026: pages sent once without their streamed <title> had it on the next load.
+    # Seen on a real site: pages sent once without their streamed <title> had it on the next load.
     loads: dict[str, int] = {}
 
     def site(request: httpx.Request) -> httpx.Response:
@@ -160,11 +160,11 @@ def test_title_missing_only_on_first_load_is_not_reported():
             return httpx.Response(404)
         if path == "/":
             return httpx.Response(200, html=streamed_title_page("Home").replace(
-                "<main>", '<main><a href="/companies/1password">1P</a><a href="/untitled">U</a>'))
-        if path == "/companies/1password":
+                "<main>", '<main><a href="/companies/acme">Acme</a><a href="/untitled">U</a>'))
+        if path == "/companies/acme":
             if loads[path] == 1:  # the busy first answer: the page without its streamed metadata
                 return httpx.Response(200, html=streamed_title_page("x").replace("<title>x</title>", ""))
-            return httpx.Response(200, html=streamed_title_page("1Password employees | Kello"))
+            return httpx.Response(200, html=streamed_title_page("Acme employees | Example"))
         if path == "/untitled":
             return httpx.Response(200, html="<html><head></head><body><p>No title, ever.</p></body></html>")
         return httpx.Response(404)
@@ -173,7 +173,7 @@ def test_title_missing_only_on_first_load_is_not_reported():
                       transport=httpx.MockTransport(site))
     result = asyncio.run(crawler.run())
 
-    assert result.pages["https://late.test/companies/1password"].title == "1Password employees | Kello"
+    assert result.pages["https://late.test/companies/acme"].title == "Acme employees | Example"
     assert findings_by_check(result)["missing-titles"].urls == ["https://late.test/untitled"]
 
 

@@ -112,7 +112,7 @@ BROKER_GOOD = """
   for (const [id, v] of Object.entries(parts)) $(id).textContent = rupees(v);
   $('total').textContent = rupees(Object.values(parts).reduce((a, c) => a + c, 0));"""
 
-# Trackk's mistakes: no STT anywhere, stamp duty on both sides, SEBI's fee ten times too small.
+# Mistakes seen on a real calculator: no STT anywhere, stamp duty on both sides, SEBI's fee ten times too small.
 BROKER_WRONG = """
   const exch = 0.0000345 * turnover, sebi = turnover / 1e7, gst = 0.18 * (exch + sebi), stamp = 0.00015 * turnover;
   const parts = {exch, sebi, gst, stamp};
@@ -475,5 +475,5 @@ def test_number_parsing_and_emi():
     assert parse_number("7.1 %") == 7.1
     assert parse_number("50L") == 5_000_000
     assert parse_number("1.5 Cr") == 15_000_000
-    assert round(emi(8_000_000, 7.1, 240)) == 62_505  # matches Ambak's calculator to the rupee
+    assert round(emi(8_000_000, 7.1, 240)) == 62_505  # matches a lender's own calculator to the rupee
     assert emi(120_000, 0, 12) == 10_000
